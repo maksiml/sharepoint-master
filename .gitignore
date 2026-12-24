@@ -1,8 +1,5 @@
-# Obsidian: per-machine UI state and caches (pane layout, open files, etc.)
-.obsidian/workspace.json
-.obsidian/workspace-mobile.json
-.obsidian/workspaces.json
-.obsidian/cache/
+# Obsidian: vault settings, per-machine UI state and caches
+.obsidian/
 
 # Obsidian: vault trash folder
 .trash/
