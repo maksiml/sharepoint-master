@@ -2,9 +2,9 @@
 
 A small command line utility for Windows that lets people and AI agents retrieve content from Microsoft SharePoint sites by automating a browser.
 
-This document covers retrieving a meeting recording, given its URL: its transcript, and its video. Documents and discovery of recordings are later phases. Microsoft Graph and Teams-specific content (chat, attendance) are out of scope.
+This document covers retrieving a meeting recording, given its URL: its transcript, its video, and a map of what the video shows when (people, slides, a demo, and each slide). Documents and discovery of recordings are later phases. Microsoft Graph and Teams-specific content (chat, attendance) are out of scope.
 
-Status: implemented and tested against two mock recordings; see [Findings](#findings) and [Implementation status](#implementation-status). Items marked **Unverified** have not been observed on a real page.
+Status: implemented and tested against twelve mock recordings; see [Findings](#findings) and [Implementation status](#implementation-status). Items marked **Unverified** have not been observed on a real page.
 
 ## Overview
 
@@ -29,10 +29,18 @@ The utility drives the installed Microsoft Edge through Playwright for .NET. The
    |                                      Formatter: json | vtt | md
    |
    +-- video <url> ----------------------> VideoDownloader
-                                             |  capture decrypted fragments (MSE hook)
-                                             |  join tracks with ffmpeg
-                                             v
-                                          MP4 file
+   |                                         |  capture decrypted fragments (MSE hook)
+   |                                         |  join tracks with ffmpeg
+   |                                         v
+   |                                      MP4 file
+   |                                         |
+   +-- segments <url|file> --------------> VideoSegmenter (+ transcript, if any)
+   |                                         |  frames from ffmpeg, two-stage classifier,
+   |                                         |  slide detector, slide images
+   |                                         v
+   |                                      Formatter: json | vtt | md
+   |
+   +-- clip <file> ----------------------> ffmpeg: cut a time range
 ```
 
 ## Technology
@@ -50,9 +58,11 @@ The utility drives the installed Microsoft Edge through Playwright for .NET. The
 ```
 src/
   SharePointMaster.Cli/          entry point, commands, exit codes, output
-  SharePointMaster.Core/         browser session, extraction, media, model, formatters
+  SharePointMaster.Core/         browser session, extraction, media, segmentation, model, formatters
 tests/
-  SharePointMaster.Tests/        parser and formatter tests, sanitised fixtures
+  SharePointMaster.Tests/        parser, formatter and segmentation tests, synthetic fixtures
+tools/
+  SharePointMaster.SegmentationEval/  scores segmentation against ground truth (not shipped)
 documentation/
 ```
 
@@ -66,6 +76,9 @@ spm auth status  [--url <site>]
 spm auth logout
 spm transcript <url> [--format json|vtt|md] [--out <file>] [--strategy auto|dom|network] [--timeout <seconds>]
 spm video <url>      [--out <file-or-dir>] [--rate <speed>] [--timeout <seconds>]
+spm segments <url|file> [--format json|vtt|md] [--out <file>] [--slides <dir>] [--transcript <file>]
+                        [--video <file>] [--no-transcript] [--timeout <seconds>]
+spm clip <file>      --from <time> --to <time> --out <file> [--copy]
 spm probe <url>      [--out <dir>] [--timeout <seconds>]
 ```
 
@@ -73,7 +86,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose` (prog
 
 - `--format` defaults to `md`, and to `json` when `--json` is given.
 - `--strategy` defaults to `auto`: read the pane, and use the network capture only if that fails. `dom` and `network` force one of the two.
-- `--timeout` defaults to 120 seconds for `transcript` and `probe`, 60 for `auth status`, 300 for `auth login`.
+- `--timeout` defaults to 120 seconds for `transcript` and `probe`, 60 for `auth status`, 300 for `auth login`, 600 for `video` and 1800 for `segments` (which downloads the video first when given an address).
 - With `--out`, the transcript goes to the file and the command reports the path, format, strategy and number of entries.
 
 ### Output rules
@@ -98,7 +111,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose` (prog
 | 5    | `no_transcript` | The recording has no transcript, or it is not shown to this user.                                    |
 | 6    | `timeout`       | The page or the transcript did not load in time.                                                     |
 | 7    | `busy`          | Another `spm` process holds the stored browser profile. Cannot occur in silent sign-in mode.         |
-| 8    | `dependency_missing` | A needed external tool is absent. `spm video` needs ffmpeg; see [Video download](#video-download). |
+| 8    | `dependency_missing` | A needed external tool is absent. `video`, `segments` and `clip` need ffmpeg; see [Video download](#video-download). |
 
 An agent can act on these without parsing text: on 3 it asks its user to sign in, on 5 it moves on.
 
@@ -215,6 +228,67 @@ The JSON result names the strategy that produced the transcript, so that a calle
 
 Selectors and endpoints here depend on a page Microsoft may change; the capture hook needs only that the player uses Media Source Extensions, which is more stable than any selector.
 
+## Video segmentation
+
+`spm segments` marks what a recording shows when, so that a person or an agent can go straight to a part: the slides that were shown, or the stretch where someone demonstrates something. Every moment gets one label:
+
+| Label | Meaning |
+| --- | --- |
+| `PEOPLE` | Nothing is shared: participant video or avatars. |
+| `SLIDES` | A presentation is shared. |
+| `DEMO` | An application, browser or desktop is shared to show something, including pauses while the presenter talks. |
+
+Inside slides segments, each distinct slide is listed with its time on screen, its builds (animation steps), whether it was shown before, and optionally a picture of it. With a transcript, every segment and slide carries the speakers and the text spoken while it was on screen. `spm clip` then cuts any time range out of the video.
+
+The input is a local video, or a recording's address: then the video is downloaded as by `spm video` (to a temporary file, unless `--video` names one) and the transcript is fetched as by `spm transcript`. A recording without a transcript is segmented without text.
+
+**Why from the pixels.** The player offers no record of who shared what when. Its item metadata has the recording's start and end and nothing else, and the table of contents is off for meeting recordings. The request named `cdnmedia/timelineeventstream` is not a list of events: it returns 16 bytes, the segment key, and is never used. Teams' own layout is regular enough to read instead.
+
+### How it works
+
+Everything runs on small greyscale frames: ffmpeg decodes 2 frames per second, scaled to 480×270. A 68-minute recording is analysed in about 40 seconds.
+
+1. **Measure each frame** (`FeatureExtractor`) in the *stage*, the area left of the participant strip where Teams shows shared content or the gallery: how many pixels changed since the previous frame, a little or clearly, and the size of the box around them; the share of pixels on sharp edges; the share taken by the most common grey level; how much of the stage is letterboxed. Outside the stage: whether the top right corner is filled (a lone speaker fills the frame) and whether the strip under the presenter's video is black (one presenter sharing).
+2. **People or shared content** (`SegmentClassifier`, stage 1). A camera picture changes in every frame and has few sharp edges; a shared screen is pixel-identical most of the time and full of edges. Each frame gets log-odds from those cues, and a two-state Viterbi pass picks the most likely sequence, with a cost for each switch, so a burst of scrolling does not become a people segment.
+3. **Slides or demo** inside each share (stage 2). A demo shows frequent small changes: typing, the pointer, scrolling, menus. Slides stay still between jumps. Each frame is evidence one way or the other, and a second Viterbi pass with a high switching cost keeps a minute of idle demo as `DEMO`. Motion in every frame (a GIF or a video on a slide) counts as neither. A share under 10 seconds has too little activity to judge and is labelled by appearance. Because new content is often idle at first, each slides/demo boundary is then moved back to the visual jump that started it, preferring a jump where the letterbox changes (a different source).
+4. **Slides** (`SlideDetector`). Each slides segment is decoded once more. A new state starts when more than 0.15 % of the stage differs from the current picture and the picture has settled; a moving pointer stays below that, an added line of text does not. Pixels that change in most frames (playing media) are ignored. States under a second are transitions. A short state that gives way to the picture before it, and changes only a compact area, is an overlay (a notification) and is dropped, as are black loading screens. A change that only adds ink to the slide's background is a *build* of the same slide; anything else is a new slide, or a slide shown again when the picture matches an earlier one, across the whole recording.
+5. **Pictures.** With `--slides`, ffmpeg takes one full-resolution frame from the last state of each slide (so builds are complete), cropped to the non-black area: the slide without letterbox.
+
+The constants were tuned on the mock recordings below; they are named in the code, next to the reasoning.
+
+### Output
+
+- **json.** `segments` (index, `type`, start and end in milliseconds and as `hh:mm:ss.fff`, the slides in it, speakers, text) and `slides` (index, `number`, segment, start, end, `buildStepsMs`, `revisit`, the slide's box in source pixels, `image`, speakers, text).
+- **vtt.** One cue per segment, and one per slide inside slides segments: chapters for a player.
+- **md.** For reading and for language models: a heading per segment, a sub-heading per slide with its picture and what was said.
+
+```json
+{
+  "durationMs": 424900,
+  "segments": [
+    { "index": 2, "type": "SLIDES", "startMs": 82000, "endMs": 193000, "start": "00:01:22.000", "end": "00:03:13.000", "slides": [1, 2, 3, 4], "speakers": ["Presenter"], "text": "…" }
+  ],
+  "slides": [
+    { "index": 1, "number": 1, "segment": 2, "startMs": 86000, "endMs": 102500, "buildStepsMs": [], "revisit": false, "box": { "x": 0, "y": 68, "width": 1672, "height": 944 }, "image": "C:\\…\\slide-001.png", "text": "…" }
+  ]
+}
+```
+
+### Ground truth and scoring
+
+Ten mock recordings (Mocks 03–12) were made for this, each a genuine Teams recording with a `*.truth.json` file: the segments (labels as above, plus `UNKNOWN` for layout changes in progress), every slide change with its slide number and animation step, and events such as share start and stop, notifications and idle periods. Times are integer milliseconds from the first frame of the recording. The scenarios: mode switching, a demo with idle pauses, several participants and two presenters, slide edge cases, the three ways to share slides, short and noisy shares, demo variety, people only, no transcript, and a 68-minute recording.
+
+`tools/SharePointMaster.SegmentationEval` runs the segmentation on a video and scores it against its truth file: label accuracy on a half-second grid (ignoring `UNKNOWN`), segment boundaries found within 3 seconds, slide changes found within 2.5 seconds, and whether each found change is correctly a build or a new slide. Results are in [Findings](#findings).
+
+### Limits
+
+- Tuned on Teams recordings at 1920×1080 and one Teams layout. Other meeting tools, gallery layouts or resolutions may need new constants.
+- A participant without camera in a gallery of avatars is still, like a slide; a meeting of avatars only is likely to be read as slides.
+- Slides that differ by one or two characters are not told apart (as fine as a moving pointer).
+- The same deck shared as a window is not matched to the same deck shared full screen: the window frame changes the picture.
+- PowerPoint Live is recorded as still images: builds appear complete at once, so they are not reported.
+- Slide titles are not read; the transcript text is what makes slides searchable. Text recognition is a possible addition.
+
 ## Data model
 
 ```csharp
@@ -283,13 +357,15 @@ No HAR file is written: it would hold the session cookies. Tokens in the saved m
 - Transcripts and videos go only where the user directs them: standard output, or the named file (the video defaults to `<title>.mp4` in the current directory).
 - The profile directory holds session cookies. It is in the user's profile, protected by Windows file permissions, and removed by `auth logout`.
 - No telemetry. The only network traffic is the browser talking to Microsoft's sign-in and the SharePoint site.
-- Test fixtures are synthetic or sanitised. Real transcripts, videos and probe captures are never committed.
+- Test fixtures are synthetic or sanitised. Real transcripts, videos, slide images, segmentation results, ground-truth files and probe captures are never committed.
+- `spm segments` given an address keeps the downloaded video only where `--video` says; otherwise it is written to a temporary directory and deleted when the command ends. Slide images go only to the `--slides` directory. Analysis frames stay in memory.
 - The utility retrieves what the session is shown — the transcript on the page, the video as it plays — and nothing the session is not shown. It does not break encryption or recover access it was refused: `spm video` keeps the frames the player itself decrypts for display, and never reads the decryption key. A recording the user cannot view yields `access_denied`.
 
 ## Testing
 
-- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the three formatters and the classification of addresses, against synthetic fixtures. Run with `dotnet test`.
+- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the formatters and the classification of addresses; for segmentation, the classifier on synthetic feature sequences, the slide detector on synthetic frames (builds, revisits, overlays, loading screens), the outputs and the clip arguments. Run with `dotnet test`.
 - **Manual acceptance:** `transcript` on each mock recording; compare the text with its control transcript (`*.control.vtt`). The 30-minute recording is the test that scrolling reaches the end.
+- **Segmentation scoring:** `tools/SharePointMaster.SegmentationEval` against the ground truth of the mock recordings (see [Video segmentation](#video-segmentation)). Rerun it after any change to the classifier or the slide detector.
 - Automated end-to-end tests against a live tenant are not planned.
 
 ## Findings
@@ -405,6 +481,59 @@ The run was on a second machine, under a different Windows account than the one 
 - The `dependency_missing` path was not exercised live (ffmpeg was installed); it is covered by the fast-fail logic and a unit test of the code name.
 - A second machine or a different account — as with the transcript, untested beyond this one machine.
 
+### 2026-12-25: mock recordings for segmentation
+
+**Setup.** Ten new mock recordings (Mocks 03–12, 3 to 68 minutes), made to the scenarios listed under [Video segmentation](#video-segmentation), each with a ground-truth file, a control transcript, notes on what did not go to plan, and the decks used. Opened as a viewer that was given read access.
+
+**Result.**
+- At first only three of the ten opened: the share covered the folder with the truth files, not the folder where Teams saves recordings. The others showed "You don't have access" with a Request Access button. `spm` took that page for a slow player and ended in `timeout`; it now recognises it and ends in `access_denied`. Once the recordings were shared, all ten opened.
+- The player's durations match the truth files to within 75 ms, so truth times can be used on the downloaded videos directly.
+- All ten downloaded with `spm video`: 17 to 37 seconds each, 270 seconds for the 68-minute one.
+- The truth files are consistent: ordered, contiguous segments covering the recording, valid labels, and every slide inside a slides segment.
+- From the notes: Teams records PowerPoint Live as still images, so builds appear complete at once and animated pictures do not move; the slide edge cases were therefore shown as a full-screen slide show. PowerPoint Live shows a black "Loading…" screen for about 4 seconds when a share starts.
+
+### 2026-12-25: the player has no share timeline
+
+**Question.** Does the player expose when sharing started and stopped, or who presented?
+
+**Result.** No. Over all ten recordings, the player's requests are the item, its analytics and reactions, thumbnails, the transcript list, the manifest and the segments. The item's `media` facet holds the recording's start and end times only, and its table of contents is off. `cdnmedia/timelineeventstream` returns 16 bytes with a key id: it is the segment key, not a timeline. A probe saved those responses by mistake; they were deleted at once, and `spm` never requests or reads that endpoint. Segmentation therefore works from the video.
+
+### 2026-12-25: segmentation accuracy
+
+**Setup.** `spm segments` on the ten mock videos, scored by `tools/SharePointMaster.SegmentationEval`. The rules were developed on Mocks 03–11; Mock 12 was held back until they were settled. It reuses their content, so it is a check of stability more than an independent test.
+
+**Result.**
+
+| Recording | Labels right | Boundaries found | Slide changes found | Found changes that are real |
+| --- | --- | --- | --- | --- |
+| 03 Mode switching | 100.0 % | 5 / 5 | 7 / 7 | 7 / 7 |
+| 04 Demo heavy | 100.0 % | 2 / 2 | – | – |
+| 05 Several participants | 100.0 % | 3 / 3 | 4 / 4 | 4 / 4 |
+| 06 Slide edge cases | 99.9 % | 2 / 2 | 16 / 18 | 13 / 13 |
+| 07 Sharing modes | 99.4 % | 10 / 10 | 12 / 12 | 12 / 12 |
+| 08 Short and noisy | 98.0 % | 8 / 8 | 5 / 5 | 5 / 7 |
+| 09 Demo variety | 100.0 % | 6 / 6 | – | – |
+| 10 People only | 100.0 % | – | – | – |
+| 11 No transcript | 100.0 % | 2 / 2 | 4 / 4 | 4 / 4 |
+| 12 Long recording | 99.6 % | 62 / 62 | 84 / 88 | 78 / 84 |
+| **All** | **99.7 %** | **100 / 100** | **132 / 138** | **123 / 131** |
+
+- No boundary was invented: every boundary found is within 3 seconds of a true one; the mean offset is under a second.
+- Every slide change found was correctly a build or a new slide (132 of 132).
+- Mock 02, which has no truth file, gives one slides segment with 23 slides, at the times a separate scene-detection probe had found.
+- Speed: 2–5 seconds for the short mocks, 40 seconds for 68 minutes, on top of the download.
+- Misses: two slides that differ by one number (Mock 06, and its repeat in Mock 12); a 6-second demo shared and stopped at once, labelled slides (Mock 08); one notification held until the share stopped (Mock 08).
+
+**Not covered.** Real meetings: real cameras throughout, galleries of avatars only, screens at other resolutions, other Teams layouts (Together mode, large gallery), other meeting tools, recordings not made in Teams.
+
+### 2026-12-25: a recording without transcript
+
+**Question.** (Open question 2.) How does a recording without transcript present itself?
+
+**Setup.** Mock 11, recorded with transcription off. Transcription ran for a few seconds with the recording and stopped before anyone spoke.
+
+**Result.** `spm transcript` ends in `no_transcript` (exit code 5) after about 29 seconds with every strategy: the 25-second wait for the pane, not an empty list. `spm segments` given the address continues without text.
+
 ## Implementation status
 
 | Part | State |
@@ -416,13 +545,18 @@ The run was on a second machine, under a different Windows account than the one 
 | Pane extraction | Done. |
 | Network capture fallback | Done; tested by forcing it with `--strategy network`. |
 | Formats `json`, `vtt`, `md` | Done. |
-| Video download (`video`) | Done; one recording, two tracks. Needs ffmpeg. |
+| Video download (`video`) | Done; twelve recordings, two tracks each. Needs ffmpeg. |
+| Segmentation (`segments`) | Done; scored on ten mock recordings. Needs ffmpeg. |
+| Clips (`clip`) | Done. Needs ffmpeg. |
 
 ## Open questions
 
 1. Does silent sign-in hold in other environments? In the cases tested so far (two machines), headless sign-in worked.
-2. How does a recording without transcript present itself? The extractor relies on the empty list of transcripts, or on the 25-second wait. The list is not always seen (one run of three on 2026-12-25), so the wait may be the usual path.
-3. Does `spm video` hold up when the player offers a quality ladder and switches rendition mid-playback, or when there is no audio track? Only a single-quality, two-track recording has been captured. Capturing at a fixed low speed should discourage switching, but this is untested.
+2. Does `spm video` hold up when the player offers a quality ladder and switches rendition mid-playback, or when there is no audio track? Only single-quality, two-track recordings have been captured. Capturing at a fixed low speed should discourage switching, but this is untested.
+3. How well does segmentation carry over to real meetings: real cameras, galleries of avatars, other Teams layouts and screen resolutions? The constants were tuned on mock recordings only.
+4. Should slide titles be read with text recognition (for example the OCR built into Windows), so that slides can be found by what they say and not only by what was said?
+
+Answered on 2026-12-25: a recording without transcript ends in `no_transcript` after the 25-second wait; see [Findings](#findings).
 
 Decided on 2026-12-25:
 

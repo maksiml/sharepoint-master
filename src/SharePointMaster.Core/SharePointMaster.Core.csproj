@@ -10,4 +10,8 @@
     <PackageReference Include="Microsoft.Playwright" Version="1.66.1" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="SharePointMaster.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -51,6 +51,42 @@ public static class TranscriptFormatter
         }),
     }, JsonOptions) + "\n";
 
+    /// <summary>Reads a transcript written by <see cref="ToJson"/>. Throws <see cref="ExitCode.Usage"/> if it is not one.</summary>
+    public static Transcript FromJson(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            string? Text(JsonElement e, string name) =>
+                e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+            var entries = root.GetProperty("entries").EnumerateArray().Select(e => new TranscriptEntry(
+                Text(e, "id"),
+                Text(e, "speaker"),
+                ParseTime(Text(e, "start") ?? throw new FormatException("An entry has no start.")),
+                Text(e, "end") is { } end ? ParseTime(end) : null,
+                Text(e, "text") ?? "")).ToList();
+
+            return new Transcript(Text(root, "sourceUrl") ?? "", Text(root, "title"), Text(root, "language"),
+                Text(root, "strategy") ?? "file", entries);
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or FormatException or InvalidOperationException)
+        {
+            throw new SpmException(ExitCode.Usage, "The transcript file is not a transcript written by 'spm transcript --format json'.", ex);
+        }
+    }
+
+    /// <summary>Parses <c>hh:mm:ss.fff</c>, where hours may exceed 23.</summary>
+    public static TimeSpan ParseTime(string text)
+    {
+        var parts = text.Split(':');
+        if (parts.Length != 3) throw new FormatException($"'{text}' is not a time.");
+        return TimeSpan.FromHours(int.Parse(parts[0], System.Globalization.CultureInfo.InvariantCulture))
+               + TimeSpan.FromMinutes(int.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture))
+               + TimeSpan.FromSeconds(double.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture));
+    }
+
     public static string ToVtt(Transcript transcript)
     {
         var text = new StringBuilder("WEBVTT\n");

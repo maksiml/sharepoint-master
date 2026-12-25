@@ -6,4 +6,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/SharePointMaster.Tests/SharePointMaster.Tests.csproj" />
   </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/SharePointMaster.SegmentationEval/SharePointMaster.SegmentationEval.csproj" />
+  </Folder>
 </Solution>

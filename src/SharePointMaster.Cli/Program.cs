@@ -7,6 +7,8 @@ using SharePointMaster.Core.Diagnostics;
 using SharePointMaster.Core.Extraction;
 using SharePointMaster.Core.Formatting;
 using SharePointMaster.Core.Media;
+using SharePointMaster.Core.Model;
+using SharePointMaster.Core.Segmentation;
 
 Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
@@ -137,6 +139,170 @@ videoCommand.SetAction((parse, ct) => Run(parse, async context =>
         humanToStdout: true);
 }));
 root.Subcommands.Add(videoCommand);
+
+// ---- segments -------------------------------------------------------------------------------
+
+var segmentsInput = new Argument<string>("input")
+{
+    Description = "A local video file, or the address of a recording (then the video is downloaded first, as with 'spm video').",
+};
+var segmentsFormat = new Option<string?>("--format")
+{
+    Description = "Output format: json, vtt (chapters) or md. Default: md, or json when --json is given.",
+};
+segmentsFormat.AcceptOnlyFromAmong("json", "vtt", "md");
+var segmentsOut = new Option<string?>("--out") { Description = "Write the result to this file instead of standard output." };
+var segmentsSlides = new Option<string?>("--slides") { Description = "Save a picture of every slide (PNG) in this directory." };
+var segmentsTranscript = new Option<string?>("--transcript")
+{
+    Description = "A transcript saved with 'spm transcript --format json', to attach what was said to each segment and slide.",
+};
+var segmentsVideo = new Option<string?>("--video")
+{
+    Description = "With an address: keep the downloaded video at this path. Default: a temporary file, deleted afterwards.",
+};
+var segmentsNoTranscript = new Option<bool>("--no-transcript")
+{
+    Description = "With an address: do not fetch the transcript.",
+};
+var segmentsTimeout = TimeoutOption(1800);
+
+var segmentsCommand = new Command("segments",
+    "Marks what a recording shows when: people, slides or a demo, and each slide. Needs ffmpeg.");
+segmentsCommand.Arguments.Add(segmentsInput);
+segmentsCommand.Options.Add(segmentsFormat);
+segmentsCommand.Options.Add(segmentsOut);
+segmentsCommand.Options.Add(segmentsSlides);
+segmentsCommand.Options.Add(segmentsTranscript);
+segmentsCommand.Options.Add(segmentsVideo);
+segmentsCommand.Options.Add(segmentsNoTranscript);
+segmentsCommand.Options.Add(segmentsTimeout);
+segmentsCommand.SetAction((parse, ct) => Run(parse, async context =>
+{
+    var input = parse.GetValue(segmentsInput)!;
+    var format = Enum.Parse<SegmentsFormat>(parse.GetValue(segmentsFormat) ?? (context.Json ? "json" : "md"), ignoreCase: true);
+    var outPath = parse.GetValue(segmentsOut) is { } o ? Path.GetFullPath(o) : null;
+    var slidesDir = parse.GetValue(segmentsSlides) is { } d ? Path.GetFullPath(d) : null;
+    var keepVideo = parse.GetValue(segmentsVideo);
+
+    Transcript? transcript = null;
+    if (parse.GetValue(segmentsTranscript) is { } transcriptFile)
+    {
+        if (!File.Exists(transcriptFile)) throw new SpmException(ExitCode.Usage, $"The file '{transcriptFile}' does not exist.");
+        transcript = TranscriptFormatter.FromJson(await File.ReadAllTextAsync(transcriptFile, ct));
+    }
+
+    SegmentationResult result;
+    string? videoPath = null;
+    if (File.Exists(input))
+    {
+        Ffmpeg.Locate();
+        result = await VideoSegmenter.AnalyzeAsync(input, new SegmentOptions(slidesDir, transcript, context.Log), ct);
+    }
+    else
+    {
+        var url = Navigation.ValidateUrl(input);
+        Ffmpeg.Locate();
+        var tempDir = keepVideo is null ? Path.Combine(Path.GetTempPath(), "spm-segments-" + Guid.NewGuid().ToString("N")) : null;
+        try
+        {
+            await using var session = await BrowserSession.OpenAsync(new BrowserOptions(context.Headed, Log: context.Log), ct);
+            var video = await VideoDownloader.DownloadAsync(session,
+                new VideoOptions(url, keepVideo ?? tempDir + Path.DirectorySeparatorChar, Seconds(parse, segmentsTimeout), Log: context.Log), ct);
+            videoPath = keepVideo is null ? null : video.Out;
+
+            if (transcript is null && !parse.GetValue(segmentsNoTranscript))
+            {
+                try
+                {
+                    transcript = await TranscriptExtractor.ExtractAsync(session.Page,
+                        new ExtractOptions(url, TimeSpan.FromSeconds(120), ExtractionStrategy.Auto, context.Log), ct);
+                }
+                catch (SpmException ex) when (ex.Code is ExitCode.NoTranscript)
+                {
+                    context.Log("segments: the recording has no transcript; continuing without one");
+                }
+            }
+
+            result = await VideoSegmenter.AnalyzeAsync(video.Out, new SegmentOptions(slidesDir, transcript, context.Log), ct);
+            result = result with { Source = url, Title = video.Title ?? result.Title };
+        }
+        finally
+        {
+            if (tempDir is not null)
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    var text = SegmentsFormatter.Format(result, format, outPath is null ? null : Path.GetDirectoryName(outPath));
+    if (outPath is null)
+    {
+        Console.Out.Write(text);
+        return;
+    }
+
+    Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+    await File.WriteAllTextAsync(outPath, text, new UTF8Encoding(false), ct);
+    context.Result(
+        new
+        {
+            ok = true,
+            @out = outPath,
+            format = format.ToString().ToLowerInvariant(),
+            segmentCount = result.Segments.Count,
+            slideCount = result.Slides.Count,
+            slides = slidesDir,
+            video = videoPath,
+            transcript = result.TranscriptStrategy is not null,
+        },
+        $"Wrote {result.Segments.Count} segments and {result.Slides.Count} slides to {outPath}.");
+}));
+root.Subcommands.Add(segmentsCommand);
+
+// ---- clip -----------------------------------------------------------------------------------
+
+var clipInput = new Argument<string>("file") { Description = "A local video file." };
+var clipFrom = new Option<string>("--from") { Description = "Start: seconds, mm:ss or hh:mm:ss.", Required = true };
+var clipTo = new Option<string>("--to") { Description = "End: seconds, mm:ss or hh:mm:ss.", Required = true };
+var clipOut = new Option<string>("--out") { Description = "The MP4 file to write.", Required = true };
+var clipCopy = new Option<bool>("--copy")
+{
+    Description = "Copy instead of re-encoding: much faster, but the clip starts at the keyframe before --from.",
+};
+foreach (var option in new[] { clipFrom, clipTo })
+{
+    option.Validators.Add(result =>
+    {
+        if (Clipper.ParseTime(result.GetValueOrDefault<string>() ?? "") is null)
+        {
+            result.AddError($"{option.Name} must be seconds, mm:ss or hh:mm:ss.");
+        }
+    });
+}
+
+var clipCommand = new Command("clip", "Cuts a time range out of a video file, for example one segment. Needs ffmpeg.");
+clipCommand.Arguments.Add(clipInput);
+clipCommand.Options.Add(clipFrom);
+clipCommand.Options.Add(clipTo);
+clipCommand.Options.Add(clipOut);
+clipCommand.Options.Add(clipCopy);
+clipCommand.SetAction((parse, ct) => Run(parse, async context =>
+{
+    var from = Clipper.ParseTime(parse.GetValue(clipFrom)!)!.Value;
+    var to = Clipper.ParseTime(parse.GetValue(clipTo)!)!.Value;
+    var output = Path.GetFullPath(parse.GetValue(clipOut)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+    await Clipper.ClipAsync(parse.GetValue(clipInput)!, from, to, output, parse.GetValue(clipCopy), ct);
+    context.Result(
+        new { ok = true, @out = output, fromMs = (long)from.TotalMilliseconds, toMs = (long)to.TotalMilliseconds, bytes = new FileInfo(output).Length },
+        $"Wrote {to - from:hh\\:mm\\:ss\\.fff} to {output}.",
+        humanToStdout: true);
+}));
+root.Subcommands.Add(clipCommand);
 
 // ---- probe ----------------------------------------------------------------------------------
 
