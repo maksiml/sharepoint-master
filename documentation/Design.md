@@ -331,6 +331,30 @@ The run was on a second machine, under a different Windows account than the one 
 - The network capture was available but not used; `--strategy network` was not run with this account.
 - The sign-in configuration of the second machine was not recorded.
 
+### 2026-12-25: network capture with an account that may not download
+
+**Question.** Does `--strategy network` work for a user who may view a recording but not download its transcript, and does it give the same transcript as the pane?
+
+**Setup.** Mock 02, on the same machine and with the same account as in the finding above. Published build. Three runs, started at the same time, each to a file outside the repository:
+
+```
+.\publish\spm.exe transcript $url --strategy network --format md   --out "$env:TEMP\spm-transcripts\Mock 02 - network.md" --verbose
+.\publish\spm.exe transcript $url --strategy network --format json --out "$env:TEMP\spm-transcripts\Mock 02 - network.json" --verbose
+.\publish\spm.exe transcript $url --strategy dom     --format json --out "$env:TEMP\spm-transcripts\Mock 02 - dom.json" --verbose
+```
+
+**Result.** Yes to both.
+
+- Both network runs end with exit code 0 and 215 entries (`read from: network`). The Markdown run took about 9 seconds.
+- The two JSON outputs were compared entry by entry. All 215 ids, texts and speakers are the same.
+- Start times from the network are in milliseconds; those from the pane are the same times cut to whole seconds (largest difference 0.999 s). Every entry from the network has an end time, and no entry from the pane has one. This matches what the owner's account showed.
+- The Markdown of the two strategies is not identical, although the entries are. A paragraph is split when it has run 60 seconds, and the times cut to whole seconds move two entries across that limit. Of 28 paragraph breaks, 2 fall at another entry (pane: 00:09:57 and 00:10:58; network: 00:10:03 and 00:11:06). The pane Markdown is from the run in the finding above.
+- The transcript document was captured in all three runs. The list of transcripts was logged in only one of them (`network: recording has 1 transcript(s)`); in the two JSON outputs `language` is absent, as it is when that request is not seen.
+
+**Not covered.**
+- The output was still not compared with the owner's output, only the two strategies with each other on this account.
+- Why the list of transcripts was seen in one run of three. The runs were in parallel; a single run was not repeated to see whether that matters.
+
 ## Implementation status
 
 | Part | State |
@@ -346,6 +370,9 @@ The run was on a second machine, under a different Windows account than the one 
 ## Open questions
 
 1. Does silent sign-in hold in other environments? In the cases tested so far (two machines), headless sign-in worked.
-2. How does a recording without transcript present itself? The extractor relies on the empty list of transcripts, or on the 25-second wait.
-3. Packaging: the publish folder works. A single file has not been tried; the Playwright driver has to sit next to the executable in any case.
-4. Final name of the executable.
+2. How does a recording without transcript present itself? The extractor relies on the empty list of transcripts, or on the 25-second wait. The list is not always seen (one run of three on 2026-12-25), so the wait may be the usual path.
+
+Decided on 2026-12-25:
+
+- The executable keeps the name `spm`.
+- Packaging stays the publish folder. A single file is not pursued for now.
