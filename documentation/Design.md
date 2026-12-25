@@ -189,7 +189,7 @@ The JSON result names the strategy that produced the transcript, so that a calle
 | Observation | Exit code |
 | --- | --- |
 | Redirect to the sign-in host | `auth_required` |
-| Access-denied page, or the page "This item might not exist or is no longer available" (English text only) | `access_denied` |
+| Access-denied page, or a player page reading "This item might not exist or is no longer available" or "You don't have access" (English text only) | `access_denied` |
 | Player loaded, and the list of transcripts is empty or no transcript appears within 25 seconds | `no_transcript` |
 | Nothing conclusive before `--timeout` | `timeout` |
 

@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace SharePointMaster.Core.Extraction;
 
 /// <summary>
@@ -36,10 +38,14 @@ public static class PaneSelectors
     public const string TranscriptButton = "button[role='menuitem'][aria-label='Transcript']";
 
     /// <summary>
-    /// Text of the page SharePoint shows instead of the player when the item was deleted
-    /// or the user may not view it. English only; in other languages the command ends in a timeout.
+    /// Text of the pages SharePoint shows instead of the player: "This item might not exist or is
+    /// no longer available" (deleted, or hidden from the user) and "You don't have access" with a
+    /// Request Access button (the item exists but is not shared with the user). English only; in
+    /// other languages the command ends in a timeout.
     /// </summary>
-    public const string UnavailableText = "This item might not exist or is no longer available";
+    public static readonly Regex UnavailableText = new(
+        @"This item might not exist or is no longer available|You don['’]t have access",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>The selectors as an argument for the scripts below.</summary>
     public static object AsArgument() => new

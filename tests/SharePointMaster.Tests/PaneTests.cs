@@ -2,6 +2,20 @@ using SharePointMaster.Core.Extraction;
 
 namespace SharePointMaster.Tests;
 
+public class UnavailableTextTests
+{
+    [Theory]
+    [InlineData("This item might not exist or is no longer available")]
+    [InlineData("You don't have access.")]
+    [InlineData("You don’t have access")]
+    public void Matches_pages_shown_instead_of_the_player(string text) =>
+        Assert.Matches(PaneSelectors.UnavailableText, text);
+
+    [Fact]
+    public void Does_not_match_the_download_permission_message() =>
+        Assert.DoesNotMatch(PaneSelectors.UnavailableText, "You don't have permission to download");
+}
+
 public class PaneTimeTests
 {
     [Theory]
