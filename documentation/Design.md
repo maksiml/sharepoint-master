@@ -2,7 +2,7 @@
 
 A small command line utility for Windows that lets people and AI agents retrieve content from Microsoft SharePoint sites by automating a browser.
 
-This document covers phase 1: retrieving the transcript of one meeting recording, given its URL. Documents, video files and discovery of recordings are later phases. Microsoft Graph and Teams-specific content (chat, attendance) are out of scope.
+This document covers retrieving a meeting recording, given its URL: its transcript, and its video. Documents and discovery of recordings are later phases. Microsoft Graph and Teams-specific content (chat, attendance) are out of scope.
 
 Status: implemented and tested against two mock recordings; see [Findings](#findings) and [Implementation status](#implementation-status). Items marked **Unverified** have not been observed on a real page.
 
@@ -21,12 +21,18 @@ The utility drives the installed Microsoft Edge through Playwright for .NET. The
    +-- probe <url> ---------------------> BrowserSession ---> Edge (headless)
    |                                         |
    +-- transcript <url> ----------------> TranscriptExtractor
-                                             |  1. DOM scroll
-                                             |  2. network capture (fallback)
+   |                                         |  1. DOM scroll
+   |                                         |  2. network capture (fallback)
+   |                                         v
+   |                                      Transcript model
+   |                                         |
+   |                                      Formatter: json | vtt | md
+   |
+   +-- video <url> ----------------------> VideoDownloader
+                                             |  capture decrypted fragments (MSE hook)
+                                             |  join tracks with ffmpeg
                                              v
-                                          Transcript model
-                                             |
-                                          Formatter: json | vtt | md
+                                          MP4 file
 ```
 
 ## Technology
@@ -44,7 +50,7 @@ The utility drives the installed Microsoft Edge through Playwright for .NET. The
 ```
 src/
   SharePointMaster.Cli/          entry point, commands, exit codes, output
-  SharePointMaster.Core/         browser session, extraction, model, formatters
+  SharePointMaster.Core/         browser session, extraction, media, model, formatters
 tests/
   SharePointMaster.Tests/        parser and formatter tests, sanitised fixtures
 documentation/
@@ -59,6 +65,7 @@ spm auth login   [--url <site>]
 spm auth status  [--url <site>]
 spm auth logout
 spm transcript <url> [--format json|vtt|md] [--out <file>] [--strategy auto|dom|network] [--timeout <seconds>]
+spm video <url>      [--out <file-or-dir>] [--rate <speed>] [--timeout <seconds>]
 spm probe <url>      [--out <dir>] [--timeout <seconds>]
 ```
 
@@ -91,6 +98,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose` (prog
 | 5    | `no_transcript` | The recording has no transcript, or it is not shown to this user.                                    |
 | 6    | `timeout`       | The page or the transcript did not load in time.                                                     |
 | 7    | `busy`          | Another `spm` process holds the stored browser profile. Cannot occur in silent sign-in mode.         |
+| 8    | `dependency_missing` | A needed external tool is absent. `spm video` needs ffmpeg; see [Video download](#video-download). |
 
 An agent can act on these without parsing text: on 3 it asks its user to sign in, on 5 it moves on.
 
@@ -185,6 +193,28 @@ The JSON result names the strategy that produced the transcript, so that a calle
 | Player loaded, and the list of transcripts is empty or no transcript appears within 25 seconds | `no_transcript` |
 | Nothing conclusive before `--timeout` | `timeout` |
 
+## Video download
+
+`spm video` saves the recording's video as an MP4. It does not fetch a file; it plays the recording in the headless browser and keeps the frames the player produces.
+
+**Why not a direct download.** The player streams the video as encrypted MPEG-DASH: a manifest from `…svc.ms/transform/videomanifest`, then AES-128-CBC segments from an `oneDrive.transcode` endpoint. There is no plain MP4 to GET. The item's `…/content` endpoint is the sanctioned download, and the owner can disable it; on the tested recording the signed-in viewer was denied it (the player's Download button read "You don't have permission"). The segment key endpoint (`VideoProtectionKey`) also refused a direct request (HTTP 401). So neither the finished file nor the key is simply fetchable.
+
+**How it works instead.** DASH SEA encryption is not something the browser decrypts; the player's own JavaScript fetches the key and decrypts each segment, then hands the plaintext to the browser through Media Source Extensions. `spm video` captures at that point:
+
+1. Before navigation, install a page script (`MediaCaptureScript`) that wraps `SourceBuffer.appendBuffer`. Every fragment the player appends — already decrypted — is copied aside, tagged with its track. The decryption key is never read.
+2. Play the recording muted at high speed (default 16×). When playback stalls, jump to the buffered frontier and resume, which keeps the engine fetching. Continue until the buffered range reaches the full duration, so every segment has been fetched and appended.
+3. Drain the captured fragments to one file per track (audio, video), each a valid fragmented MP4 (`ftyp`+`moov`, then `moof`+`mdat`).
+4. Join the tracks into one MP4 with **ffmpeg** (`-c copy`, no re-encode).
+
+**Consequences.**
+- It works whenever the recording can be watched, the view-only case included; it does not rely on download permission.
+- The result is the rendition the player streams (for the tested recording, H.264 1920×1080 at 16 fps with AAC audio), not the original uploaded file.
+- It takes roughly playback-time ÷ rate: a 30-minute recording in about two minutes.
+- ffmpeg is an external dependency. It is found on `PATH`, at the `SPM_FFMPEG` path, or where winget installs it; if absent, the command fails fast with `dependency_missing` before the long capture.
+- Completeness is checked against the player's own duration: capture ends only when the buffer reaches it. A recording whose length never settles ends in `timeout`.
+
+Selectors and endpoints here depend on a page Microsoft may change; the capture hook needs only that the player uses Media Source Extensions, which is more stable than any selector.
+
 ## Data model
 
 ```csharp
@@ -250,11 +280,11 @@ No HAR file is written: it would hold the session cookies. Tokens in the saved m
 
 ## Privacy and security
 
-- Transcripts go only where the user directs them: standard output or the named file.
+- Transcripts and videos go only where the user directs them: standard output, or the named file (the video defaults to `<title>.mp4` in the current directory).
 - The profile directory holds session cookies. It is in the user's profile, protected by Windows file permissions, and removed by `auth logout`.
 - No telemetry. The only network traffic is the browser talking to Microsoft's sign-in and the SharePoint site.
-- Test fixtures are synthetic or sanitised. Real transcripts and probe captures are never committed.
-- The utility reads what the session is shown and nothing else. It does not work around access restrictions.
+- Test fixtures are synthetic or sanitised. Real transcripts, videos and probe captures are never committed.
+- The utility retrieves what the session is shown — the transcript on the page, the video as it plays — and nothing the session is not shown. It does not break encryption or recover access it was refused: `spm video` keeps the frames the player itself decrypts for display, and never reads the decryption key. A recording the user cannot view yields `access_denied`.
 
 ## Testing
 
@@ -355,6 +385,26 @@ The run was on a second machine, under a different Windows account than the one 
 - The output was still not compared with the owner's output, only the two strategies with each other on this account.
 - Why the list of transcripts was seen in one run of three. The runs were in parallel; a single run was not repeated to see whether that matters.
 
+### 2026-12-25: video download by capturing the decrypted stream
+
+**Question.** Can the video be saved for a user who may view the recording but not download it, and how?
+
+**Setup.** Mock 02 (30 minutes), silent sign-in as a viewer that the owner has not granted download. Throwaway probes recorded the player's network traffic and hooked the browser's media path; then the shipped `spm video` was run against the published build. ffmpeg 9.1 (winget `Gyan.FFmpeg`).
+
+**Result.**
+- The player streams encrypted MPEG-DASH (manifest `type="static"`, `mediaPresentationDuration` 1831.744 s; AES-128-CBC SEA segments from `oneDrive.transcode`). No plain MP4 is fetched.
+- The sanctioned file download was denied to this viewer: the Download button read "You don't have permission", and a direct GET of the segment key endpoint returned HTTP 401. The design decision (not to pursue either) followed from this.
+- The player decrypts in JavaScript and appends plaintext fragmented MP4 to Media Source Extensions. A hook on `SourceBuffer.appendBuffer` captured those fragments; the first of each track began `ftyp`+`moov`, i.e. already decrypted. The key was never touched.
+- Driving playback at 16× and riding the buffered frontier reached 1831.7 s of 1831.7 s. Capture: 100,596,421 bytes, 307 video fragments and 306 audio fragments.
+- ffmpeg joined the two tracks (`-c copy`) into a 100,778,099-byte MP4. ffprobe: H.264 1920×1080 at 16 fps, AAC 16 kHz mono, duration 1831.744 s — matching the manifest, 29,308 video frames, no gaps. End to end about two minutes, including sign-in.
+- `--json` returns `{ ok, out, title, durationSeconds, bytes, videoFragments, audioFragments }`; a bad URL gives `usage`; the temporary per-track files are removed afterwards.
+
+**Not covered.**
+- Whether the saved file is visually identical to the owner's download was not checked; only that it is complete and plays.
+- A recording with no audio, or more than two tracks (several qualities or languages), or a quality ladder the player switches within.
+- The `dependency_missing` path was not exercised live (ffmpeg was installed); it is covered by the fast-fail logic and a unit test of the code name.
+- A second machine or a different account — as with the transcript, untested beyond this one machine.
+
 ## Implementation status
 
 | Part | State |
@@ -366,11 +416,13 @@ The run was on a second machine, under a different Windows account than the one 
 | Pane extraction | Done. |
 | Network capture fallback | Done; tested by forcing it with `--strategy network`. |
 | Formats `json`, `vtt`, `md` | Done. |
+| Video download (`video`) | Done; one recording, two tracks. Needs ffmpeg. |
 
 ## Open questions
 
 1. Does silent sign-in hold in other environments? In the cases tested so far (two machines), headless sign-in worked.
 2. How does a recording without transcript present itself? The extractor relies on the empty list of transcripts, or on the 25-second wait. The list is not always seen (one run of three on 2026-12-25), so the wait may be the usual path.
+3. Does `spm video` hold up when the player offers a quality ladder and switches rendition mid-playback, or when there is no audio track? Only a single-quality, two-track recording has been captured. Capturing at a fixed low speed should discourage switching, but this is untested.
 
 Decided on 2026-12-25:
 

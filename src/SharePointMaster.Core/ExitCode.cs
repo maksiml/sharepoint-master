@@ -11,6 +11,7 @@ public enum ExitCode
     NoTranscript = 5,
     Timeout = 6,
     Busy = 7,
+    DependencyMissing = 8,
 }
 
 public static class ExitCodeExtensions
@@ -25,6 +26,7 @@ public static class ExitCodeExtensions
         ExitCode.NoTranscript => "no_transcript",
         ExitCode.Timeout => "timeout",
         ExitCode.Busy => "busy",
+        ExitCode.DependencyMissing => "dependency_missing",
         _ => "error",
     };
 }

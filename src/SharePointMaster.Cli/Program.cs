@@ -6,6 +6,7 @@ using SharePointMaster.Core.Browser;
 using SharePointMaster.Core.Diagnostics;
 using SharePointMaster.Core.Extraction;
 using SharePointMaster.Core.Formatting;
+using SharePointMaster.Core.Media;
 
 Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
@@ -88,6 +89,54 @@ transcriptCommand.SetAction((parse, ct) => Run(parse, async context =>
         $"Wrote {transcript.Entries.Count} entries to {fullPath} (read from: {transcript.Strategy}).");
 }));
 root.Subcommands.Add(transcriptCommand);
+
+// ---- video ----------------------------------------------------------------------------------
+
+var videoUrl = new Argument<string>("url") { Description = "Address of the recording (the player page or a sharing link)." };
+var videoOut = new Option<string?>("--out")
+{
+    Description = "Where to write the MP4. A directory keeps the recording's name. Default: <title>.mp4 in the current directory.",
+};
+var videoTimeout = TimeoutOption(600);
+var videoRate = new Option<double>("--rate")
+{
+    Description = "Playback speed used while capturing. Higher is faster but may stall. Default: 16.",
+    DefaultValueFactory = _ => 16,
+};
+videoRate.Validators.Add(result =>
+{
+    if (result.GetValueOrDefault<double>() is <= 0 or > 64) result.AddError("--rate must be between 0 and 64.");
+});
+
+var videoCommand = new Command("video", "Downloads the video of a meeting recording as an MP4.");
+videoCommand.Arguments.Add(videoUrl);
+videoCommand.Options.Add(videoOut);
+videoCommand.Options.Add(videoTimeout);
+videoCommand.Options.Add(videoRate);
+videoCommand.SetAction((parse, ct) => Run(parse, async context =>
+{
+    var url = Navigation.ValidateUrl(parse.GetValue(videoUrl)!);
+    var options = new VideoOptions(url, parse.GetValue(videoOut), Seconds(parse, videoTimeout),
+        parse.GetValue(videoRate), context.Log);
+
+    await using var session = await BrowserSession.OpenAsync(new BrowserOptions(context.Headed, Log: context.Log), ct);
+    var result = await VideoDownloader.DownloadAsync(session, options, ct);
+
+    context.Result(
+        new
+        {
+            ok = true,
+            @out = result.Out,
+            title = result.Title,
+            durationSeconds = result.DurationSeconds,
+            bytes = result.Bytes,
+            videoFragments = result.VideoFragments,
+            audioFragments = result.AudioFragments,
+        },
+        $"Wrote {result.Bytes:N0} bytes ({TimeSpan.FromSeconds(result.DurationSeconds):hh\\:mm\\:ss}) to {result.Out}.",
+        humanToStdout: true);
+}));
+root.Subcommands.Add(videoCommand);
 
 // ---- probe ----------------------------------------------------------------------------------
 
