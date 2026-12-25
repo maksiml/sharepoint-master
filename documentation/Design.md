@@ -4,7 +4,7 @@ A small command line utility for Windows that lets people and AI agents retrieve
 
 This document covers phase 1: retrieving the transcript of one meeting recording, given its URL. Documents, video files and discovery of recordings are later phases. Microsoft Graph and Teams-specific content (chat, attendance) are out of scope.
 
-Status: draft. A first test against the real tenant is recorded under [Findings](#findings). Items still marked **Unverified** are assumptions that the `probe` command (see [Discovery](#discovery-probe)) must confirm before the extractor is built.
+Status: implemented and tested against two mock recordings; see [Findings](#findings) and [Implementation status](#implementation-status). Items marked **Unverified** have not been observed on a real page.
 
 ## Overview
 
@@ -58,11 +58,16 @@ Executable name: `spm` (working name).
 spm auth login   [--url <site>]
 spm auth status  [--url <site>]
 spm auth logout
-spm transcript <url> [--format json|vtt|md] [--out <file>] [--timeout <seconds>]
-spm probe <url>      [--out <dir>]
+spm transcript <url> [--format json|vtt|md] [--out <file>] [--strategy auto|dom|network] [--timeout <seconds>]
+spm probe <url>      [--out <dir>] [--timeout <seconds>]
 ```
 
-Global options: `--json` (machine-readable result and errors), `--verbose`, `--headed` (debugging only; shows the browser).
+Global options: `--json` (machine-readable result and errors), `--verbose` (progress on standard error), `--headed` (debugging only; shows the browser).
+
+- `--format` defaults to `md`, and to `json` when `--json` is given.
+- `--strategy` defaults to `auto`: read the pane, and use the network capture only if that fails. `dom` and `network` force one of the two.
+- `--timeout` defaults to 120 seconds for `transcript` and `probe`, 60 for `auth status`, 300 for `auth login`.
+- With `--out`, the transcript goes to the file and the command reports the path, format, strategy and number of entries.
 
 ### Output rules
 
@@ -82,7 +87,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose`, `--h
 | 1    | `error`         | Unexpected failure.                                                                                  |
 | 2    | `usage`         | Invalid arguments.                                                                                   |
 | 3    | `auth_required` | Silent sign-in did not succeed and there is no valid stored session. A person must run `auth login`. |
-| 4    | `access_denied` | The signed-in user cannot open the recording.                                                        |
+| 4    | `access_denied` | The signed-in user cannot open the recording, or it does not exist. SharePoint shows one page for both. |
 | 5    | `no_transcript` | The recording has no transcript, or it is not shown to this user.                                    |
 | 6    | `timeout`       | The page or the transcript did not load in time.                                                     |
 | 7    | `busy`          | Another `spm` process holds the stored browser profile. Cannot occur in silent sign-in mode.         |
@@ -107,7 +112,7 @@ For machines where silent sign-in stops at the sign-in page: a device that is no
 
 - **`auth login`.** Opens Edge visibly with a dedicated profile at `%LOCALAPPDATA%\SharePointMaster\profile`, and waits until the browser lands on a SharePoint page in a signed-in state, or the user closes the window.
 - **Later runs.** If that profile exists, commands launch it headless instead of a temporary one.
-- **One process at a time.** Chromium locks its profile directory. A named mutex serialises `spm` processes in this mode; a process that cannot get it within a short wait exits with `busy`.
+- **One process at a time.** Chromium locks its profile directory. A lock file next to the profile serialises `spm` processes in this mode; a process that cannot get it within 30 seconds exits with `busy`.
 - **`auth logout`.** Deletes the profile directory, which returns the utility to silent sign-in.
 
 ### Choosing the mode
@@ -135,14 +140,26 @@ The extractor reads the transcript from the transcript pane of the player, the s
 4. Stop when the end of the list is reached and a further scroll yields no new entries.
 5. Remove duplicates that come from overlapping scroll steps, and put the entries in order.
 
-Points to settle with the probe:
+What the page looks like (recorded 2026-12-24; all selectors are in `PaneSelectors`):
 
-- **Unverified:** that the pane is a virtualised list, in which only the entries near the visible area exist in the DOM. The design assumes so; if all entries are in the DOM at once, steps 3 to 5 fall away.
-- **Unverified:** the selectors for the pane, an entry, its speaker, time and text, and which attribute identifies an entry for removing duplicates. If there is none, the key is the time plus the text.
-- **Known limit:** the pane shows a start time such as `0:22` for a group of entries by one speaker, and no end time. Entries within a group may carry no time of their own. The model therefore allows a missing end time, and the times are less fine than in a WebVTT file.
-- The pane also contains rows that are not speech, such as "started transcription" and the notice that the content is AI-generated. These are skipped.
+| What | Selector | Notes |
+| --- | --- | --- |
+| Pane | `#OneTranscript` | |
+| Scrolling element | `#scrollToTargetTargetedFocusZone` | Also `data-testid="scroll-to-target-targeted-focus-zone"`. |
+| Row | `[role='listitem'][aria-posinset]` | `aria-posinset` is the position in the list, `aria-setsize` the length of the whole list. |
+| Spoken row | `[data-transcript-copy-field='text']` | Carries `data-transcript-entry-id`. Meeting events ("started transcription") are rows too, but do not match. |
+| Entry group | closest `[role='group']` | Its `aria-label` reads `Speaker 0 minutes 23 seconds`. |
+| Speaker header | `[data-transcript-copy-field='speaker']`, `[data-transcript-copy-field='timestamp']` | Present only on the first entry of a speaker group. |
+| Open the pane | `button[role='menuitem'][aria-label='Transcript']` | `aria-expanded` tells whether the pane is open. **Unverified** in use: the pane was always open. |
 
-Selectors depend on a page that Microsoft may change. They live in one class so that they can be fixed in one place, and the extractor fails with a clear message naming the selector that matched nothing.
+- **The list is virtualised.** With 217 rows, 55 were in the DOM. A list of 39 rows was in the DOM whole.
+- **Completeness is checked, not assumed.** The extractor collects rows by position until it has as many as `aria-setsize` states. If a pass ends short, it reads once more with longer pauses; if it is still short, the pane read counts as failed. A partial transcript is never returned.
+- **Duplicates** are removed by position; without a position by entry id; without either by time plus text.
+- **Every entry has its own start time**, in whole seconds, from the label of its group. The page leaves out parts that are zero: `5 minutes` means 0:05:00. There is no end time.
+- **The label is in the language of the page.** Only English is parsed. For other languages the extractor falls back to the speaker header, so entries get the speaker and time of their speaker group. **Unverified** on a page in another language.
+- Rows that are not speech are skipped.
+
+Selectors depend on a page that Microsoft may change. They live in one class so that they can be fixed in one place.
 
 ### Strategy 2: network capture (fallback)
 
@@ -151,8 +168,11 @@ Used when the pane cannot be read: a selector matches nothing, or the scroll end
 The player requests the transcript from SharePoint when the page loads. The extractor registers a response listener before navigation, and keeps the body of the matching response in case it is needed.
 
 - **Verified:** on page load the player requests `…/_api_cached/v2.1/drives/{driveId}/items/{itemId}/cdnmedia/transcripts`, and gets status 200 in a headless session. The listener matches on `/transcripts` in the path of a `v2.1/drives/…/items/…` address.
-- **Unverified:** what that response contains. It may be the transcript itself, or a list of transcripts with a further address for the content. The body is expected to be JSON with entries of speaker, start offset, end offset and text, or WebVTT.
-- A recording may have several transcripts (languages). The pane shows one; phase 1 takes that one.
+- That first request could not be read (the browser had discarded the body). Two others can:
+  - `…/items/{itemId}?select=media/transcripts…` lists the transcripts of the recording, with language and a default flag. An empty list means the recording has no transcript; the extractor uses this to answer `no_transcript` at once.
+  - `…/items/{itemId}/media/transcripts/{transcriptId}/streamContent?format=json` is the transcript document (schema `http://stream.office.com/schemas/transcript.json`): `entries` with `id`, `text`, `speakerDisplayName`, `startOffset` and `endOffset`.
+- The entry ids are the same as `data-transcript-entry-id` in the pane.
+- A recording may have several transcripts (languages). The pane shows one; phase 1 takes that one. **Unverified:** which document the capture holds when there are several.
 
 The JSON result names the strategy that produced the transcript, so that a caller can tell which one it got.
 
@@ -161,8 +181,8 @@ The JSON result names the strategy that produced the transcript, so that a calle
 | Observation | Exit code |
 | --- | --- |
 | Redirect to the sign-in host | `auth_required` |
-| Access-denied page | `access_denied` |
-| Player loaded, no transcript pane or Transcript button, and no transcript response | `no_transcript` |
+| Access-denied page, or the page "This item might not exist or is no longer available" (English text only) | `access_denied` |
+| Player loaded, and the list of transcripts is empty or no transcript appears within 25 seconds | `no_transcript` |
 | Nothing conclusive before `--timeout` | `timeout` |
 
 ## Data model
@@ -172,6 +192,7 @@ record Transcript(
     string SourceUrl,
     string? Title,
     string? Language,
+    string Strategy,          // "dom" or "network"
     IReadOnlyList<TranscriptEntry> Entries);
 
 record TranscriptEntry(
@@ -182,13 +203,27 @@ record TranscriptEntry(
     string Text);
 ```
 
-`End` is absent when the transcript comes from the pane, which shows no end times. `Start` is then the time of the speaker group the entry belongs to.
+`End` is absent when the transcript comes from the pane, which shows no end times. `Start` is then in whole seconds. `Language` comes from the list of transcripts the player requests, and is absent if that request was not seen.
 
 ## Output formats
 
-- **json.** The model as is, times as `hh:mm:ss.fff`. Stable field names; additions only.
-- **vtt.** Standard WebVTT, speaker in a `<v Name>` voice tag. WebVTT requires an end time; where the source has none, the start of the next entry is used.
-- **md.** For reading and for language models. Consecutive entries of one speaker are merged into a paragraph, headed by the speaker and the start time:
+- **json.** The model, plus `entryCount`; times as `hh:mm:ss.fff`. Stable field names; additions only.
+
+```json
+{
+  "sourceUrl": "https://…/stream.aspx?id=…",
+  "title": "Weekly sync",
+  "language": "en-US",
+  "strategy": "dom",
+  "entryCount": 1,
+  "entries": [
+    { "id": "…/5", "speaker": "Anna Example", "start": "00:03:12.000", "end": null, "text": "We agreed to move the release by a week." }
+  ]
+}
+```
+
+- **vtt.** Standard WebVTT, speaker in a `<v Name>` voice tag. WebVTT requires an end time; where the source has none, the start of the next entry is used, and five seconds after the start for the last entry.
+- **md.** For reading and for language models. Consecutive entries of one speaker are merged into a paragraph, headed by the speaker and the start time. A speaker who goes on for more than a minute gets a new paragraph, so that times stay useful in a monologue:
 
 ```markdown
 # Weekly sync
@@ -202,15 +237,16 @@ Understood.
 
 ## Discovery (`probe`)
 
-A diagnostic command, built before the extractor. It opens a recording, and writes to a local directory:
+A diagnostic command, for when the page has changed and the extractor fails. It opens a recording and writes to a local directory:
 
-- the HTML of the transcript pane, before and after one scroll step, to settle the selectors and whether the list is virtualised,
-- the number of entries in the DOM against the height of the list,
-- a list of all requests whose address or content type suggests transcript data, and the bodies of those responses,
-- a HAR file of the page load,
-- a screenshot and the outcome of the sign-in check.
+- `summary.json`: the outcome of sign-in, the hosts the navigation passed, how many elements each selector matches, the state of the list before and after one scroll step (rows in the DOM, their positions, the length of the list, scroll heights), and every request whose address mentions transcripts,
+- `pane-before.html` and `pane-after-scroll.html`: the markup of the pane,
+- `response-N.bin`: the bodies of those requests, where the browser still had them,
+- `screenshot.png`.
 
-One run against a real recording answers the unverified points above. Its output contains meeting content, so its default directory is under `%LOCALAPPDATA%\SharePointMaster\probe`, outside the repository.
+The same summary is printed, as text or with `--json`.
+
+No HAR file is written: it would hold the session cookies. Tokens in the saved markup are replaced, and addresses are recorded without their query. The output still contains meeting content, so its default directory is under `%LOCALAPPDATA%\SharePointMaster\probe`, outside the repository.
 
 ## Privacy and security
 
@@ -222,7 +258,7 @@ One run against a real recording answers the unverified points above. Its output
 
 ## Testing
 
-- **Unit tests:** removal of duplicates and ordering of scroll batches, the payload parser, and the three formatters, against fixtures.
+- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the three formatters and the classification of addresses, against synthetic fixtures. Run with `dotnet test`.
 - **Manual acceptance:** `transcript` on each mock recording; compare the text with its control transcript (`*.control.vtt`). The 30-minute recording is the test that scrolling reaches the end.
 - Automated end-to-end tests against a live tenant are not planned.
 
@@ -255,19 +291,39 @@ One run against a real recording answers the unverified points above. Its output
 - One recording (Mock 01, 5 minutes). Mock 02 (30 minutes) was not opened.
 - The body of the transcript response was not read.
 
-## Build order
+### 2026-12-24: implementation run against the mock recordings
 
-1. Solution scaffold, CLI skeleton, exit codes, output rules.
-2. `BrowserSession` with silent sign-in, and `auth status`.
-3. `probe`. Run against the mock recordings; record the selectors and the behaviour of the list in this document.
-4. `TranscriptExtractor` (DOM scroll), model, formatters, tests. The mock recordings have control transcripts (`*.control.vtt`) to compare against.
-5. Stored-session fallback: `auth login`, `auth logout`.
-6. Network capture fallback.
+**Setup.** Same machine and account as above. Mock 01 (5 minutes, 39 rows) and Mock 02 (30 minutes, 217 rows), one speaker each.
+
+**Result.**
+- `transcript` returns 37 entries for Mock 01 in about 12 seconds, and 215 for Mock 02. In both, two rows are meeting events and are left out.
+- For Mock 02 the pane and the network capture give the same 215 entries: same ids, same text, same speaker. Start times from the pane are the network times cut to whole seconds (largest difference 0.999 s).
+- Three runs at once in silent mode all succeed, and leave no temporary profile behind.
+- A recording that does not exist ends in `access_denied` after about 4 seconds.
+- `auth login`, a run on the stored profile, two runs at once on the stored profile (the second waits) and `auth logout` work. Sign-in in the visible window completed by itself, so sign-in by a person was not exercised.
+- A framework-dependent publish (`dotnet publish -c Release -r win-x64 --self-contained false`) gives a folder of about 114 MB, most of it the Playwright driver, and runs from there.
+
+**Not covered.**
+- A recording the user may view but not download; a recording without transcript; several speakers; several transcripts; a page in another language; a closed transcript pane; a sharing link as input.
+- The `busy`, `timeout` and `auth_required` exit codes were not provoked.
+- The control transcripts (`*.control.vtt`) were not compared word by word: they hold the script that was read out, and the recognised text differs from it.
+
+## Implementation status
+
+| Part | State |
+| --- | --- |
+| CLI, exit codes, output rules | Done. |
+| Silent sign-in, `auth status` | Done. |
+| Stored session: `auth login`, `auth logout` | Done; sign-in by a person untested. |
+| `probe` | Done. |
+| Pane extraction | Done. |
+| Network capture fallback | Done; tested by forcing it with `--strategy network`. |
+| Formats `json`, `vtt`, `md` | Done. |
 
 ## Open questions
 
 1. Does a user who may view but not download a recording see the same transcript pane?
-2. Selectors and structure of the transcript pane; whether entries within a speaker group carry their own time (answered by `probe`).
-3. Does silent sign-in hold in other environments?
-4. Packaging: Playwright for .NET ships a driver next to the executable, so a true single-file publish may not be possible; a self-contained folder is the fallback. Either is acceptable, as long as no installer is needed.
+2. Does silent sign-in hold in other environments?
+3. How does a recording without transcript present itself? The extractor relies on the empty list of transcripts, or on the 25-second wait.
+4. Packaging: the publish folder works. A single file has not been tried; the Playwright driver has to sit next to the executable in any case.
 5. Final name of the executable.

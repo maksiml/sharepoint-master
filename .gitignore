@@ -3,3 +3,10 @@
 
 # Obsidian: vault trash folder
 .trash/
+
+# .NET build output
+bin/
+obj/
+*.user
+.vs/
+TestResults/
