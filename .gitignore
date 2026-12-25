@@ -10,3 +10,4 @@ obj/
 *.user
 .vs/
 TestResults/
+publish/
