@@ -304,9 +304,32 @@ No HAR file is written: it would hold the session cookies. Tokens in the saved m
 - A framework-dependent publish (`dotnet publish -c Release -r win-x64 --self-contained false`) gives a folder of about 114 MB, most of it the Playwright driver, and runs from there.
 
 **Not covered.**
-- A recording the user may view but not download; a recording without transcript; several speakers; several transcripts; a page in another language; a closed transcript pane; a sharing link as input.
+- A recording without transcript; several speakers; several transcripts; a page in another language; a closed transcript pane; a sharing link as input.
 - The `busy`, `timeout` and `auth_required` exit codes were not provoked.
 - The control transcripts (`*.control.vtt`) were not compared word by word: they hold the script that was read out, and the recognised text differs from it.
+
+### 2026-12-24: transcript download permissions are note required
+
+**Question.** Does `transcript` work for a user who may view a recording but not download its transcript?
+
+**Setup.** Mock 02 (30 minutes), opened with an account that may view the recording but not download its transcript. Published build, default strategy (`auto`), Markdown to a file:
+
+```
+.\publish\spm.exe transcript $url --format md --out "transcripts\Mock 02 - Patient Portal Redesign - Quarterly Program Review.md" --verbose
+```
+
+The run was on a second machine, under a different Windows account than the one that owns the recording.
+
+**Result.** Yes. Exit code 0, from the output of the run:
+
+- Sign-in was silent, with a temporary profile, on this machine as well.
+- The transcript was read from the pane (`read from: dom`): 217 of 217 rows, 215 entries. That is the same count the owner gets.
+- The player's own requests succeeded for this account too: the list of transcripts (1 transcript) and the transcript document (215 entries). So the network capture would have worked as a fallback.
+
+**Not covered.**
+- The text of the entries was not compared with the owner's output, only the counts.
+- The network capture was available but not used; `--strategy network` was not run with this account.
+- The sign-in configuration of the second machine was not recorded.
 
 ## Implementation status
 
@@ -322,8 +345,7 @@ No HAR file is written: it would hold the session cookies. Tokens in the saved m
 
 ## Open questions
 
-1. Does a user who may view but not download a recording see the same transcript pane?
-2. Does silent sign-in hold in other environments?
-3. How does a recording without transcript present itself? The extractor relies on the empty list of transcripts, or on the 25-second wait.
-4. Packaging: the publish folder works. A single file has not been tried; the Playwright driver has to sit next to the executable in any case.
-5. Final name of the executable.
+1. Does silent sign-in hold in other environments? In the cases tested so far (two machines), headless sign-in worked.
+2. How does a recording without transcript present itself? The extractor relies on the empty list of transcripts, or on the 25-second wait.
+3. Packaging: the publish folder works. A single file has not been tried; the Playwright driver has to sit next to the executable in any case.
+4. Final name of the executable.
