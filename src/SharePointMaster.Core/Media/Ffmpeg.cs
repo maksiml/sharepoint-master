@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace SharePointMaster.Core.Media;
 
@@ -6,8 +8,48 @@ namespace SharePointMaster.Core.Media;
 /// Finds ffmpeg and uses it to join the captured track streams into one MP4. The join is a
 /// stream copy: no re-encoding, so it is fast and loses nothing.
 /// </summary>
-public static class Ffmpeg
+public static partial class Ffmpeg
 {
+    /// <summary>
+    /// The length of <paramref name="file"/> as ffmpeg reports it, or null if it did not say.
+    /// Uses ffmpeg itself (no ffprobe): with an input and no output it prints the input's
+    /// description and exits with an error, which is expected here.
+    /// </summary>
+    public static async Task<TimeSpan?> DurationAsync(string ffmpeg, string file, CancellationToken ct = default)
+    {
+        var info = new ProcessStartInfo(ffmpeg)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var arg in new[] { "-nostdin", "-hide_banner", "-i", file }) info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info) ?? throw new SpmException(ExitCode.Error, "Could not start ffmpeg.");
+        var stdout = process.StandardOutput.ReadToEndAsync(ct);
+        var stderr = await process.StandardError.ReadToEndAsync(ct);
+        await stdout;
+        await process.WaitForExitAsync(ct);
+        return ParseDuration(stderr);
+    }
+
+    /// <summary>
+    /// Reads the <c>Duration: hh:mm:ss.ff</c> ffmpeg prints for an input, or null if there is none
+    /// (or it reads <c>N/A</c>). Parsed by hand so that lengths of a day or more are read right.
+    /// </summary>
+    public static TimeSpan? ParseDuration(string stderr)
+    {
+        var match = DurationPattern().Match(stderr);
+        if (!match.Success) return null;
+        var seconds = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) * 3600
+                      + int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) * 60
+                      + double.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture);
+        return TimeSpan.FromMilliseconds(Math.Round(seconds * 1000));
+    }
+
+    [GeneratedRegex(@"Duration: (\d+):(\d\d):(\d\d(?:\.\d+)?)")]
+    private static partial Regex DurationPattern();
+
     /// <summary>
     /// Returns the path to ffmpeg, or throws <see cref="ExitCode.DependencyMissing"/>.
     /// Looks at the <c>SPM_FFMPEG</c> environment variable, then <c>PATH</c>, then the place

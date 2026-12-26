@@ -131,6 +131,7 @@ videoCommand.SetAction((parse, ct) => Run(parse, async context =>
             @out = result.Out,
             title = result.Title,
             durationSeconds = result.DurationSeconds,
+            fileSeconds = result.OutSeconds,
             bytes = result.Bytes,
             videoFragments = result.VideoFragments,
             audioFragments = result.AudioFragments,
@@ -307,9 +308,11 @@ clipCommand.SetAction((parse, ct) => Run(parse, async context =>
     var copy = parse.GetValue(clipCopy);
     Directory.CreateDirectory(Path.GetDirectoryName(output)!);
 
+    TimeSpan written;
     if (File.Exists(input))
     {
-        await Clipper.ClipAsync(input, from, to, output, copy, ct);
+        var clip = await Clipper.ClipAsync(input, from, to, output, copy, ct);
+        (to, written) = (clip.To, clip.Written);
     }
     else
     {
@@ -319,12 +322,23 @@ clipCommand.SetAction((parse, ct) => Run(parse, async context =>
         var video = await VideoDownloader.DownloadAsync(session,
             new VideoOptions(url, output, Seconds(parse, clipTimeout), Log: context.Log, From: from, To: to, Copy: copy), ct);
         // The end may have been clamped to the recording's length.
-        to = TimeSpan.FromSeconds(Math.Min(to.TotalSeconds, video.DurationSeconds));
+        to = TimeSpan.FromSeconds(video.ToSeconds ?? to.TotalSeconds);
+        written = TimeSpan.FromSeconds(video.OutSeconds);
     }
 
+    // fromMs/toMs are the range cut (the end clamped to the input); durationMs is the measured
+    // length of the file written.
     context.Result(
-        new { ok = true, @out = output, fromMs = (long)from.TotalMilliseconds, toMs = (long)to.TotalMilliseconds, bytes = new FileInfo(output).Length },
-        $"Wrote {to - from:hh\\:mm\\:ss\\.fff} to {output}.",
+        new
+        {
+            ok = true,
+            @out = output,
+            fromMs = (long)from.TotalMilliseconds,
+            toMs = (long)to.TotalMilliseconds,
+            durationMs = (long)written.TotalMilliseconds,
+            bytes = new FileInfo(output).Length,
+        },
+        $"Wrote {written:hh\\:mm\\:ss\\.fff} to {output}.",
         humanToStdout: true);
 }));
 root.Subcommands.Add(clipCommand);

@@ -66,4 +66,4 @@ The address is the one in the browser when the recording plays (`…/_layouts/15
 
 ## Data on the machine
 
-Everything the utility keeps is under `%LOCALAPPDATA%\SharePointMaster`: the stored session after `auth login`, and the captures of `spm probe`. Transcripts, videos, segment maps and slide pictures go only where you direct them.
+Everything the utility keeps is under `%LOCALAPPDATA%\SharePointMaster`: the stored session after `auth login`, and the captures of `spm probe`. Transcripts, videos, segment maps and slide pictures go only where you direct them. The temporary capture of `video`, `segments` and `clip` is deleted after each run, unless `SPM_KEEP_CAPTURE=1` is set for debugging.

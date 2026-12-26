@@ -218,9 +218,10 @@ The JSON result names the strategy that produced the transcript, so that a calle
 **How it works instead.** DASH SEA encryption is not something the browser decrypts; the player's own JavaScript fetches the key and decrypts each segment, then hands the plaintext to the browser through Media Source Extensions. `spm video` captures at that point:
 
 1. Before navigation, install a page script (`MediaCaptureScript`) that wraps `SourceBuffer.appendBuffer`. Every fragment the player appends — already decrypted — is copied aside, tagged with its track. The decryption key is never read.
-2. Play the recording muted at high speed (default 16×). When playback stalls, jump to the buffered frontier and resume, which keeps the engine fetching. Continue until the buffered range reaches the full duration, so every segment has been fetched and appended.
-3. Drain the captured fragments to one file per track (audio, video), each a valid fragmented MP4 (`ftyp`+`moov`, then `moof`+`mdat`).
-4. Join the tracks into one MP4 with **ffmpeg** (`-c copy`, no re-encode).
+2. Play the recording muted at high speed (default 16×). The default speed is set too, and the speed is put back whenever the player lowers it: loading a new source resets an element's speed to its default, which is otherwise 1×. When playback stalls, jump to the buffered frontier and resume, which keeps the engine fetching. Continue until the buffered range reaches the full duration, so every segment has been fetched and appended. Buffered ranges count only while the element plays media of the recording's length, and if the player's length grows the capture follows it.
+3. Drain the captured fragments to one file per track, each a valid fragmented MP4 (`ftyp`+`moov`, then `moof`+`mdat`). The hook also records which media source each track belongs to.
+4. Keep only the recording's tracks: from the newest media source that captured anything, the last audio and the last video track. Some players first load a lead-in — a few black, silent seconds — in a set of source buffers of its own; those tracks are dropped. `--verbose` lists every track and whether it was kept.
+5. Join the kept tracks into one MP4 with **ffmpeg** (`-c copy`, no re-encode), and check that its length reaches the player's (within 2 seconds); otherwise fail rather than deliver a short file.
 
 **Consequences.**
 - It works whenever the recording can be watched, the view-only case included; it does not rely on download permission.
@@ -239,6 +240,8 @@ Selectors and endpoints here depend on a page Microsoft may change; the capture 
 - The result matches the same range cut from the full download: frames at the same times are identical (60 dB PSNR; one second off gives 20 dB) and the audio lines up (the difference is 34 dB below the signal).
 - An end past the recording's end is clamped to it; a start past the end is a usage error.
 - If nothing arrives from the start within a few seconds, the player is moved to the start again rather than nudged past it, so the first seconds are never skipped.
+- The joined capture must reach the end of the range, and the clip must be as long as the range (within a second; with `--copy` it may be longer). Every cut, of a local file too, names its streams (`-map 0:v:0 -map 0:a:0?`) instead of letting ffmpeg choose, is written beside `--out` and moved into place only once its length is confirmed, and its measured length is reported (`durationMs`).
+- For debugging, `SPM_KEEP_CAPTURE=1` keeps the temporary capture folder (the decrypted track files and the joined capture) and logs where it is. Delete it afterwards.
 
 ## Video segmentation
 
@@ -375,7 +378,7 @@ No HAR file is written: it would hold the session cookies. Tokens in the saved m
 
 ## Testing
 
-- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the formatters and the classification of addresses; for segmentation, the classifier on synthetic feature sequences, the slide detector on synthetic frames (builds, revisits, overlays, loading screens), the outputs and the clip arguments. Run with `dotnet test`.
+- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the formatters and the classification of addresses; for segmentation, the classifier on synthetic feature sequences, the slide detector on synthetic frames (builds, revisits, overlays, loading screens), the outputs and the clip arguments; for video, the choice of tracks (lead-in dropped), the capture range and the length checks; and, when ffmpeg is installed, cuts of small generated files (an end past the input, a start past it, a file with an extra black pair of streams). Run with `dotnet test`.
 - **Manual acceptance:** `transcript` on each mock recording; compare the text with its control transcript (`*.control.vtt`). The 30-minute recording is the test that scrolling reaches the end.
 - **Segmentation scoring:** `tools/SharePointMaster.SegmentationEval` against the ground truth of the mock recordings (see [Video segmentation](#video-segmentation)). Rerun it after any change to the classifier or the slide detector.
 - Automated end-to-end tests against a live tenant are not planned.
@@ -556,6 +559,19 @@ The run was on a second machine, under a different Windows account than the one 
 - Moving the player to the start of the range before playing works: the player fetches from there, and the capture covers the range. The 5-minute range took 52 seconds; the whole recording takes about 4½ minutes.
 - The clip matches the same range cut from the full download, frame for frame and with the audio in line (see [Part of a recording](#part-of-a-recording)). A full `spm video` download after the change is byte-identical to the one before.
 - Cutting the first 20 seconds of Mock 11 never finished, from the address and from the local file alike: ffmpeg 9.1's AAC encoder, with its default coder (`twoloop`), stops advancing at 13.4 seconds of that recording's audio and spins. Decoding the audio is fine and it holds no invalid samples; the `fast` coder encodes it without trouble. `clip` now re-encodes audio with `-aac_coder fast`, and kills ffmpeg if the command is cancelled.
+
+### 2026-12-25: a player lead-in made `clip` return 10 black seconds
+
+**Question.** In another tenant, `spm clip` of a 34-minute recording (2 s to 2036.5 s) buffered the whole range and reported success, but wrote a 10-second clip, all black and silent. Why? (Investigated there by a separate agent; checked and fixed here.)
+
+**Result.**
+- The player there loads media twice: first a black, silent lead-in of about 12 seconds, then the recording. The capture hook recorded all four source buffers. `spm video` joined all four tracks, and the cut, naming no streams, let ffmpeg choose; it chose the lead-in pair (its own rules prefer, for example, the most audio channels). Cutting a 12-second lead-in from 2 seconds leaves 10. Neither ffmpeg (`-t` is a maximum) nor `clip` (which reported the range asked for) noticed. Reproduced here with generated files: without stream names, ffmpeg picks a 1080p black pair over the real one and writes exactly 10 seconds.
+- A full `spm video` download there would have carried four streams, and `spm segments` could have analysed the lead-in, for the same reason.
+- The capture there also ran at about real time instead of 16×, which matches the speed being reset to its default when the player loaded the recording after the lead-in.
+
+**Fix.** Keep only the recording's tracks; name the streams in every ffmpeg call; keep the speed; check the lengths of the joined capture and of the clip, and report the measured length (see [Video download](#video-download) and [Part of a recording](#part-of-a-recording)). On the mock recordings, which have no lead-in, the results are unchanged: a full download is byte-identical, clips match as before, and the segmentation scores are the same.
+
+**Unverified.** The fix has not yet been run in the tenant with the lead-in. If the player there reported the lead-in's length before the recording's, the capture follows the longer length once it appears, but a whole download could still stop early if the recording's length never appears during capture.
 
 ## Implementation status
 

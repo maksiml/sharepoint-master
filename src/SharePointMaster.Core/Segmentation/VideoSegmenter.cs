@@ -205,7 +205,7 @@ public static class VideoSegmenter
         foreach (var arg in new[]
                  {
                      "-y", "-nostdin", "-v", "error", "-ss", (atMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture),
-                     "-i", file, "-frames:v", "1", "-vf", $"crop={box.W}:{box.H}:{box.X}:{box.Y}", outPath,
+                     "-i", file, "-map", "0:v:0", "-frames:v", "1", "-vf", $"crop={box.W}:{box.H}:{box.X}:{box.Y}", outPath,
                  })
         {
             info.ArgumentList.Add(arg);

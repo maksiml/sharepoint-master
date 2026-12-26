@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using SharePointMaster.Core.Media;
 
 namespace SharePointMaster.Core.Segmentation;
 
@@ -47,6 +48,9 @@ public static partial class FrameReader
 
         info.ArgumentList.Add("-i");
         info.ArgumentList.Add(file);
+        // Always the first video stream, never one ffmpeg picks by its own rules.
+        info.ArgumentList.Add("-map");
+        info.ArgumentList.Add("0:v:0");
         info.ArgumentList.Add("-vf");
         info.ArgumentList.Add($"fps={Fps.ToString(CultureInfo.InvariantCulture)},scale={Width}:{Height}:flags=area,format=gray");
         info.ArgumentList.Add("-an");
@@ -94,25 +98,17 @@ public static partial class FrameReader
         }
 
         var size = SizePattern().Match(stderr);
-        var duration = DurationPattern().Match(stderr);
         return new VideoInfo(
             size.Success
                 ? (int.Parse(size.Groups[1].Value, CultureInfo.InvariantCulture), int.Parse(size.Groups[2].Value, CultureInfo.InvariantCulture))
                 : null,
-            duration.Success
-                ? (long)Math.Round(1000 * (int.Parse(duration.Groups[1].Value, CultureInfo.InvariantCulture) * 3600
-                                           + int.Parse(duration.Groups[2].Value, CultureInfo.InvariantCulture) * 60
-                                           + double.Parse(duration.Groups[3].Value, CultureInfo.InvariantCulture)))
-                : null);
+            Ffmpeg.ParseDuration(stderr) is { } duration ? (long)duration.TotalMilliseconds : null);
     }
 
     private static string Seconds(long ms) => (ms / 1000.0).ToString("0.###", CultureInfo.InvariantCulture);
 
     [GeneratedRegex(@"Stream #\S+.*?Video:.*?\b(\d{2,5})x(\d{2,5})\b")]
     private static partial Regex SizePattern();
-
-    [GeneratedRegex(@"Duration: (\d+):(\d\d):(\d\d(?:\.\d+)?)")]
-    private static partial Regex DurationPattern();
 }
 
 /// <summary>What ffmpeg said about the source: frame size and duration (of the whole file).</summary>

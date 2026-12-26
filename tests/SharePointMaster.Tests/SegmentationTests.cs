@@ -272,10 +272,130 @@ public class ClipperTests
         Assert.Equal("15", encode[encode.ToList().IndexOf("-t") + 1]);
         // The default AAC coder hangs on some meeting audio.
         Assert.Equal("fast", encode[encode.ToList().IndexOf("-aac_coder") + 1]);
+        // ffmpeg never picks the streams itself.
+        Assert.Equal("0:v:0", encode[encode.ToList().IndexOf("-map") + 1]);
+        Assert.Contains("0:a:0?", encode);
 
         var copy = Clipper.Arguments("in.mp4", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(25), "out.mp4", copy: true);
         Assert.Equal("copy", copy[copy.ToList().IndexOf("-c") + 1]);
+        Assert.Contains("0:a:0?", copy);
         Assert.Equal("out.mp4", copy[^1]);
+    }
+
+    [Fact]
+    public void A_clip_shorter_than_its_range_is_an_error()
+    {
+        // The reported failure: 2 s to 2036.5 s asked for, 10 s written.
+        var error = Assert.Throws<SpmException>(() =>
+            Clipper.CheckLength(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2036.5)));
+        Assert.Equal(ExitCode.Error, error.Code);
+
+        // Frame rounding, and the longer clips of --copy, are fine.
+        Clipper.CheckLength(TimeSpan.FromSeconds(14.6), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(25));
+        Clipper.CheckLength(TimeSpan.FromSeconds(17), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(25));
+    }
+
+    [Theory]
+    [InlineData("  Duration: 00:33:58.42, start: 0.000000, bitrate: 512 kb/s", 2038420)]
+    [InlineData("  Duration: 25:00:01.50, start: 0.000000", 90001500)]
+    public void Reads_the_duration_ffmpeg_reports(string stderr, long ms) =>
+        Assert.Equal(ms, (long)Ffmpeg.ParseDuration(stderr)!.Value.TotalMilliseconds);
+
+    [Fact]
+    public void No_duration_when_ffmpeg_does_not_know_it() =>
+        Assert.Null(Ffmpeg.ParseDuration("  Duration: N/A, bitrate: N/A"));
+}
+
+/// <summary>Runs ffmpeg on small generated files. Passes without checking when ffmpeg is absent.</summary>
+public sealed class ClipperFileTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "spm-test-" + Guid.NewGuid().ToString("N"));
+
+    public ClipperFileTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    private static string? FindFfmpeg()
+    {
+        try { return Ffmpeg.Locate(); }
+        catch (SpmException) { return null; }
+    }
+
+    private static async Task Generate(string ffmpeg, string output, params string[] args)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo(ffmpeg)
+        {
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+        };
+        foreach (var arg in new[] { "-y", "-nostdin", "-v", "error" }.Concat(args).Append(output)) info.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(info)!;
+        var stderr = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, stderr);
+    }
+
+    private static readonly string[] TwelveSeconds =
+    [
+        "-f", "lavfi", "-i", "testsrc=size=320x180:rate=16:duration=12",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=12",
+        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
+    ];
+
+    [Fact]
+    public async Task An_end_past_the_video_is_clamped_and_the_measured_length_reported()
+    {
+        if (FindFfmpeg() is not { } ffmpeg) return;
+        var input = Path.Combine(_dir, "in.mp4");
+        await Generate(ffmpeg, input, TwelveSeconds);
+
+        var output = Path.Combine(_dir, "out.mp4");
+        var result = await Clipper.ClipAsync(input, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2036.5), output, copy: false);
+
+        Assert.InRange(result.To.TotalSeconds, 11.9, 12.1);
+        Assert.InRange(result.Written.TotalSeconds, 9.8, 10.2);
+        Assert.True(File.Exists(output));
+        Assert.Empty(Directory.GetFiles(_dir, "out.spm-*")); // no partial file left
+    }
+
+    [Fact]
+    public async Task A_start_past_the_video_is_a_usage_error()
+    {
+        if (FindFfmpeg() is not { } ffmpeg) return;
+        var input = Path.Combine(_dir, "in.mp4");
+        await Generate(ffmpeg, input, TwelveSeconds);
+
+        var error = await Assert.ThrowsAsync<SpmException>(() =>
+            Clipper.ClipAsync(input, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(40), Path.Combine(_dir, "out.mp4"), copy: false));
+        Assert.Equal(ExitCode.Usage, error.Code);
+    }
+
+    [Fact]
+    public async Task The_first_video_and_audio_streams_are_cut_whatever_else_the_file_holds()
+    {
+        if (FindFfmpeg() is not { } ffmpeg) return;
+        // A 30-second recording first, then a 12-second black, silent extra pair of streams,
+        // which ffmpeg's own choice could have picked.
+        var recording = Path.Combine(_dir, "recording.mp4");
+        await Generate(ffmpeg, recording,
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=16:duration=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=30",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest");
+        var leadIn = Path.Combine(_dir, "leadin.mp4");
+        await Generate(ffmpeg, leadIn,
+            "-f", "lavfi", "-i", "color=black:size=1920x1080:rate=16:duration=12",
+            "-f", "lavfi", "-i", "anullsrc=sample_rate=48000:channel_layout=stereo",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-t", "12");
+        var mixed = Path.Combine(_dir, "mixed.mp4");
+        await Generate(ffmpeg, mixed, "-i", recording, "-i", leadIn, "-map", "0", "-map", "1", "-c", "copy");
+
+        var result = await Clipper.ClipAsync(mixed, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(20),
+            Path.Combine(_dir, "out.mp4"), copy: false);
+        Assert.InRange(result.Written.TotalSeconds, 17.8, 18.2);
     }
 }
 
@@ -307,5 +427,62 @@ public class VideoRangeTests
         Assert.Equal(2430, VideoDownloader.BufferedFrom(ranges, 2400));
         Assert.Equal(2400, VideoDownloader.BufferedFrom([(0, 12)], 2400));
         Assert.Equal(12, VideoDownloader.BufferedFrom([(0, 12)], 0));
+    }
+
+    [Fact]
+    public void Keeps_the_recording_and_drops_the_lead_in()
+    {
+        // The reported case: a black, silent lead-in in one media source, then the recording.
+        CapturedTrack[] tracks =
+        [
+            new(0, "audio/mp4; codecs=\"mp4a.40.2\"", 0), new(1, "video/mp4; codecs=\"avc1.42c028\"", 0),
+            new(2, "audio/mp4; codecs=\"mp4a.40.2\"", 1), new(3, "video/mp4; codecs=\"avc1.640028\"", 1),
+        ];
+        var counts = new Dictionary<int, int> { [0] = 3, [1] = 3, [2] = 400, [3] = 400 };
+        Assert.Equal([2, 3], VideoDownloader.SelectTracks(tracks, counts));
+    }
+
+    [Fact]
+    public void Keeps_the_last_buffer_of_each_kind_when_one_source_is_reused()
+    {
+        CapturedTrack[] tracks =
+        [
+            new(0, "audio/mp4", 0), new(1, "video/mp4", 0),
+            new(2, "audio/mp4", 0), new(3, "video/mp4", 0),
+        ];
+        var counts = new Dictionary<int, int> { [0] = 3, [1] = 3, [2] = 400, [3] = 400 };
+        Assert.Equal([2, 3], VideoDownloader.SelectTracks(tracks, counts));
+    }
+
+    [Fact]
+    public void A_single_set_of_tracks_is_kept_as_is()
+    {
+        CapturedTrack[] tracks = [new(0, "audio/mp4", 0), new(1, "video/mp4", 0)];
+        var counts = new Dictionary<int, int> { [0] = 28, [1] = 28 };
+        Assert.Equal([0, 1], VideoDownloader.SelectTracks(tracks, counts));
+    }
+
+    [Fact]
+    public void A_newer_source_that_captured_nothing_does_not_count()
+    {
+        CapturedTrack[] tracks = [new(0, "audio/mp4", 0), new(1, "video/mp4", 0), new(2, "video/mp4", 1)];
+        var counts = new Dictionary<int, int> { [0] = 28, [1] = 28 };
+        Assert.Equal([0, 1], VideoDownloader.SelectTracks(tracks, counts));
+    }
+
+    [Fact]
+    public void Buffering_counts_only_while_the_recording_plays()
+    {
+        Assert.True(VideoDownloader.PlaysRecording(2038.4, 2038.42));
+        Assert.False(VideoDownloader.PlaysRecording(12.0, 2038.42)); // the lead-in
+        Assert.False(VideoDownloader.PlaysRecording(null, 2038.42));
+    }
+
+    [Fact]
+    public void Capture_stops_just_past_the_range_and_never_past_the_recording()
+    {
+        Assert.Equal(2701, VideoDownloader.StopAt((2400, 2700), 4062));
+        Assert.Equal(160.9, VideoDownloader.StopAt((150, 161.4), 161.4), 3);
+        Assert.Equal(160.9, VideoDownloader.StopAt(null, 161.4), 3);
     }
 }
