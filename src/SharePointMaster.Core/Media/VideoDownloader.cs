@@ -5,12 +5,20 @@ using SharePointMaster.Core.Extraction;
 
 namespace SharePointMaster.Core.Media;
 
+/// <summary>
+/// What to download. With <see cref="From"/> and <see cref="To"/> only that part of the recording
+/// is played and captured, and the result is cut to exactly that range (or, with
+/// <see cref="Copy"/>, copied from the keyframe before <see cref="From"/>).
+/// </summary>
 public sealed record VideoOptions(
     string Url,
     string? OutPath,
     TimeSpan Timeout,
     double PlaybackRate = 16,
-    Action<string>? Log = null);
+    Action<string>? Log = null,
+    TimeSpan? From = null,
+    TimeSpan? To = null,
+    bool Copy = false);
 
 public sealed record VideoResult(
     string Out,
@@ -49,12 +57,13 @@ public static class VideoDownloader
         // The <video> element appears before its metadata; wait for a settled length.
         var duration = await WaitForDurationAsync(page, deadline, ct);
         var title = await TitleAsync(page);
+        var range = RangeFor(options.From, options.To, duration);
         var workDir = Path.Combine(Path.GetTempPath(), "spm-video-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(workDir);
 
         try
         {
-            var (bytes, counts) = await CaptureAsync(page, duration, options.PlaybackRate, workDir, deadline, log, ct);
+            var (bytes, counts) = await CaptureAsync(page, duration, range, options.PlaybackRate, workDir, deadline, log, ct);
             if (bytes == 0)
             {
                 throw new SpmException(ExitCode.Error, "No video fragments were captured.");
@@ -69,7 +78,19 @@ public static class VideoDownloader
             var outPath = MediaPaths.ResolveOutPath(options.OutPath, title);
             Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
             log($"video: joining {trackFiles.Count} track(s) with ffmpeg");
-            await Ffmpeg.MuxAsync(ffmpeg, trackFiles, outPath, ct);
+            if (range is { } cut)
+            {
+                // The joined capture keeps the recording's timeline, so the cut uses the same times.
+                var joined = Path.Combine(workDir, "captured.mp4");
+                await Ffmpeg.MuxAsync(ffmpeg, trackFiles, joined, ct);
+                var (from, to) = (TimeSpan.FromSeconds(cut.From), TimeSpan.FromSeconds(cut.To));
+                log($"video: cutting {from:hh\\:mm\\:ss\\.fff}-{to:hh\\:mm\\:ss\\.fff}");
+                await Clipper.ClipAsync(joined, from, to, outPath, options.Copy, ct);
+            }
+            else
+            {
+                await Ffmpeg.MuxAsync(ffmpeg, trackFiles, outPath, ct);
+            }
 
             return new VideoResult(
                 outPath, title, duration, new FileInfo(outPath).Length,
@@ -81,9 +102,49 @@ public static class VideoDownloader
         }
     }
 
-    private static async Task<(long Bytes, Dictionary<int, int> Counts)> CaptureAsync(IPage page, double duration,
-        double rate, string workDir, DateTime deadline, Action<string> log, CancellationToken ct)
+    /// <summary>
+    /// The range to capture in seconds, or null for the whole recording. The end is clamped to the
+    /// recording's length; a start at or past the end is a usage error.
+    /// </summary>
+    internal static (double From, double To)? RangeFor(TimeSpan? from, TimeSpan? to, double duration)
     {
+        if (from is null && to is null) return null;
+        var start = from?.TotalSeconds ?? 0;
+        var end = Math.Min(to?.TotalSeconds ?? duration, duration);
+        if (start >= duration)
+        {
+            throw new SpmException(ExitCode.Usage,
+                $"--from is past the end of the recording ({TimeSpan.FromSeconds(duration):hh\\:mm\\:ss}).");
+        }
+
+        if (end <= start) throw new SpmException(ExitCode.Usage, "--to must be later than --from.");
+        return (start, end);
+    }
+
+    /// <summary>
+    /// How far playback has buffered from <paramref name="start"/> on: the furthest end of a
+    /// buffered range that reaches past <paramref name="start"/>, or <paramref name="start"/> if
+    /// none does. Ranges the player buffered before it was moved to the start are ignored.
+    /// </summary>
+    internal static double BufferedFrom(IEnumerable<(double Start, double End)> ranges, double start)
+    {
+        var end = start;
+        foreach (var range in ranges)
+        {
+            if (range.End > start && range.End > end) end = range.End;
+        }
+
+        return end;
+    }
+
+    private static async Task<(long Bytes, Dictionary<int, int> Counts)> CaptureAsync(IPage page, double duration,
+        (double From, double To)? range, double rate, string workDir, DateTime deadline, Action<string> log,
+        CancellationToken ct)
+    {
+        var start = range?.From ?? 0;
+        // A little past the end of the range, so the fragment holding the last frame is in.
+        var stopAt = range is { } r ? Math.Min(r.To + 1, duration - 0.5) : duration - 0.5;
+        var span = stopAt - start;
         var streams = new Dictionary<int, FileStream>();
         var counts = new Dictionary<int, int>();
         long bytes = 0;
@@ -109,9 +170,9 @@ public static class VideoDownloader
 
         try
         {
-            await page.EvaluateAsync(MediaCaptureScript.Play, rate);
+            await page.EvaluateAsync(MediaCaptureScript.Play, new { rate, start });
 
-            var lastEnd = 0.0;
+            var lastEnd = start;
             var lastProgressAt = DateTime.UtcNow;
             var lastLogAt = DateTime.MinValue;
 
@@ -123,7 +184,7 @@ public static class VideoDownloader
                 await Drain();
 
                 var state = ReadState(await page.EvaluateAsync<string>(MediaCaptureScript.State));
-                var end = state.End;
+                var end = BufferedFrom(state.Ranges, start);
 
                 if (end > lastEnd + 0.01)
                 {
@@ -133,11 +194,14 @@ public static class VideoDownloader
 
                 if (DateTime.UtcNow - lastLogAt > ProgressEvery)
                 {
-                    log($"video: buffered {end:F0}s of {duration:F0}s ({Math.Min(100, end / duration * 100):F0}%)");
+                    var share = span > 0 ? Math.Clamp((end - start) / span * 100, 0, 100) : 100;
+                    log(range is null
+                        ? $"video: buffered {end:F0}s of {duration:F0}s ({share:F0}%)"
+                        : $"video: buffered to {end:F0}s of {start:F0}-{stopAt:F0}s ({share:F0}%)");
                     lastLogAt = DateTime.UtcNow;
                 }
 
-                if (end >= duration - 0.5)
+                if (end >= stopAt)
                 {
                     // Let any last fragments land, then drain once more.
                     await Task.Delay(DrainInterval, ct);
@@ -148,12 +212,22 @@ public static class VideoDownloader
                 if (DateTime.UtcNow > deadline)
                 {
                     throw new SpmException(ExitCode.Timeout,
-                        $"The video did not finish downloading in time (reached {end:F0}s of {duration:F0}s).");
+                        $"The video did not finish downloading in time (reached {end:F0}s of {stopAt:F0}s).");
                 }
 
                 if (state.Paused || DateTime.UtcNow - lastProgressAt > StallBeforeNudge)
                 {
-                    await page.EvaluateAsync(MediaCaptureScript.Advance, Math.Min(end, duration));
+                    if (start > 0 && end <= start)
+                    {
+                        // Nothing has arrived from the start yet: ask for the start again rather than
+                        // nudging past it, which would lose the first seconds of the range.
+                        await page.EvaluateAsync(MediaCaptureScript.Play, new { rate, start });
+                    }
+                    else
+                    {
+                        await page.EvaluateAsync(MediaCaptureScript.Advance, Math.Min(end, duration));
+                    }
+
                     lastProgressAt = DateTime.UtcNow;
                 }
             }
@@ -229,7 +303,8 @@ public static class VideoDownloader
         counts.Where(pair => mimes.ElementAtOrDefault(pair.Key)?.StartsWith(kind, StringComparison.OrdinalIgnoreCase) == true)
             .Sum(pair => pair.Value);
 
-    private sealed record PlayerState(double? Duration, double End, bool Paused, bool Unsupported);
+    private sealed record PlayerState(double? Duration, IReadOnlyList<(double Start, double End)> Ranges,
+        bool Paused, bool Unsupported);
 
     private static PlayerState ReadState(string json)
     {
@@ -237,9 +312,18 @@ public static class VideoDownloader
         var root = doc.RootElement;
         double? duration = root.TryGetProperty("duration", out var d) && d.ValueKind == JsonValueKind.Number
             ? d.GetDouble() : null;
+        var ranges = new List<(double, double)>();
+        if (root.TryGetProperty("ranges", out var r) && r.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var pair in r.EnumerateArray())
+            {
+                ranges.Add((pair[0].GetDouble(), pair[1].GetDouble()));
+            }
+        }
+
         return new PlayerState(
             duration,
-            root.TryGetProperty("end", out var e) && e.ValueKind == JsonValueKind.Number ? e.GetDouble() : 0,
+            ranges,
             root.TryGetProperty("paused", out var p) && p.ValueKind == JsonValueKind.True,
             root.TryGetProperty("unsupported", out var u) && u.ValueKind == JsonValueKind.True);
     }

@@ -45,7 +45,9 @@ public static class Clipper
         }
         else
         {
-            args.AddRange(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac"]);
+            // The AAC encoder's default coder (twoloop) never finishes on some meeting audio (seen
+            // with ffmpeg 9.1 on a mock recording); the fast coder does, and is ample for speech.
+            args.AddRange(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-aac_coder", "fast"]);
         }
 
         args.AddRange(["-movflags", "+faststart", output]);
@@ -68,9 +70,20 @@ public static class Clipper
         foreach (var arg in Arguments(input, from, to, output, copy)) info.ArgumentList.Add(arg);
 
         using var process = Process.Start(info) ?? throw new SpmException(ExitCode.Error, "Could not start ffmpeg.");
-        var stderr = await process.StandardError.ReadToEndAsync(ct);
-        await process.StandardOutput.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct);
+        string stderr;
+        try
+        {
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+            stderr = await process.StandardError.ReadToEndAsync(ct);
+            await stdoutTask;
+            await process.WaitForExitAsync(ct);
+        }
+        catch
+        {
+            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            throw;
+        }
+
         if (process.ExitCode != 0)
         {
             var tail = stderr.Length > 800 ? stderr[^800..] : stderr;

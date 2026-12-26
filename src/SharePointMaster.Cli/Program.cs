@@ -265,7 +265,10 @@ root.Subcommands.Add(segmentsCommand);
 
 // ---- clip -----------------------------------------------------------------------------------
 
-var clipInput = new Argument<string>("file") { Description = "A local video file." };
+var clipInput = new Argument<string>("input")
+{
+    Description = "A local video file, or the address of a recording (then only that part is played and captured).",
+};
 var clipFrom = new Option<string>("--from") { Description = "Start: seconds, mm:ss or hh:mm:ss.", Required = true };
 var clipTo = new Option<string>("--to") { Description = "End: seconds, mm:ss or hh:mm:ss.", Required = true };
 var clipOut = new Option<string>("--out") { Description = "The MP4 file to write.", Required = true };
@@ -284,19 +287,41 @@ foreach (var option in new[] { clipFrom, clipTo })
     });
 }
 
-var clipCommand = new Command("clip", "Cuts a time range out of a video file, for example one segment. Needs ffmpeg.");
+var clipTimeout = TimeoutOption(600);
+
+var clipCommand = new Command("clip",
+    "Cuts a time range out of a video file or a recording, for example one segment. Needs ffmpeg.");
 clipCommand.Arguments.Add(clipInput);
 clipCommand.Options.Add(clipFrom);
 clipCommand.Options.Add(clipTo);
 clipCommand.Options.Add(clipOut);
 clipCommand.Options.Add(clipCopy);
+clipCommand.Options.Add(clipTimeout);
 clipCommand.SetAction((parse, ct) => Run(parse, async context =>
 {
+    var input = parse.GetValue(clipInput)!;
     var from = Clipper.ParseTime(parse.GetValue(clipFrom)!)!.Value;
     var to = Clipper.ParseTime(parse.GetValue(clipTo)!)!.Value;
+    if (to <= from) throw new SpmException(ExitCode.Usage, "--to must be later than --from.");
     var output = Path.GetFullPath(parse.GetValue(clipOut)!);
+    var copy = parse.GetValue(clipCopy);
     Directory.CreateDirectory(Path.GetDirectoryName(output)!);
-    await Clipper.ClipAsync(parse.GetValue(clipInput)!, from, to, output, parse.GetValue(clipCopy), ct);
+
+    if (File.Exists(input))
+    {
+        await Clipper.ClipAsync(input, from, to, output, copy, ct);
+    }
+    else
+    {
+        var url = Navigation.ValidateUrl(input);
+        Ffmpeg.Locate();
+        await using var session = await BrowserSession.OpenAsync(new BrowserOptions(context.Headed, Log: context.Log), ct);
+        var video = await VideoDownloader.DownloadAsync(session,
+            new VideoOptions(url, output, Seconds(parse, clipTimeout), Log: context.Log, From: from, To: to, Copy: copy), ct);
+        // The end may have been clamped to the recording's length.
+        to = TimeSpan.FromSeconds(Math.Min(to.TotalSeconds, video.DurationSeconds));
+    }
+
     context.Result(
         new { ok = true, @out = output, fromMs = (long)from.TotalMilliseconds, toMs = (long)to.TotalMilliseconds, bytes = new FileInfo(output).Length },
         $"Wrote {to - from:hh\\:mm\\:ss\\.fff} to {output}.",

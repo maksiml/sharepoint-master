@@ -270,9 +270,42 @@ public class ClipperTests
         var encode = Clipper.Arguments("in.mp4", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(25), "out.mp4", copy: false);
         Assert.Contains("libx264", encode);
         Assert.Equal("15", encode[encode.ToList().IndexOf("-t") + 1]);
+        // The default AAC coder hangs on some meeting audio.
+        Assert.Equal("fast", encode[encode.ToList().IndexOf("-aac_coder") + 1]);
 
         var copy = Clipper.Arguments("in.mp4", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(25), "out.mp4", copy: true);
         Assert.Equal("copy", copy[copy.ToList().IndexOf("-c") + 1]);
         Assert.Equal("out.mp4", copy[^1]);
+    }
+}
+
+public class VideoRangeTests
+{
+    [Fact]
+    public void No_range_means_the_whole_recording() =>
+        Assert.Null(VideoDownloader.RangeFor(null, null, 600));
+
+    [Fact]
+    public void The_end_is_clamped_to_the_recording()
+    {
+        var range = VideoDownloader.RangeFor(TimeSpan.FromSeconds(150), TimeSpan.FromSeconds(540), 161.4);
+        Assert.Equal((150.0, 161.4), range);
+    }
+
+    [Fact]
+    public void A_start_past_the_end_is_a_usage_error()
+    {
+        var error = Assert.Throws<SpmException>(() => VideoDownloader.RangeFor(TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(360), 161.4));
+        Assert.Equal(ExitCode.Usage, error.Code);
+    }
+
+    [Fact]
+    public void Buffering_counts_only_from_the_start_on()
+    {
+        // The player buffered the opening before it was moved to 2400 s.
+        (double, double)[] ranges = [(0, 12), (2398, 2430)];
+        Assert.Equal(2430, VideoDownloader.BufferedFrom(ranges, 2400));
+        Assert.Equal(2400, VideoDownloader.BufferedFrom([(0, 12)], 2400));
+        Assert.Equal(12, VideoDownloader.BufferedFrom([(0, 12)], 0));
     }
 }

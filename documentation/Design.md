@@ -40,7 +40,10 @@ The utility drives the installed Microsoft Edge through Playwright for .NET. The
    |                                         v
    |                                      Formatter: json | vtt | md
    |
-   +-- clip <file> ----------------------> ffmpeg: cut a time range
+   +-- clip <url|file> ------------------> VideoDownloader, only the range (for an address)
+                                             |  then ffmpeg: cut the time range
+                                             v
+                                          MP4 file
 ```
 
 ## Technology
@@ -78,7 +81,7 @@ spm transcript <url> [--format json|vtt|md] [--out <file>] [--strategy auto|dom|
 spm video <url>      [--out <file-or-dir>] [--rate <speed>] [--timeout <seconds>]
 spm segments <url|file> [--format json|vtt|md] [--out <file>] [--slides <dir>] [--transcript <file>]
                         [--video <file>] [--no-transcript] [--timeout <seconds>]
-spm clip <file>      --from <time> --to <time> --out <file> [--copy]
+spm clip <url|file>  --from <time> --to <time> --out <file> [--copy] [--timeout <seconds>]
 spm probe <url>      [--out <dir>] [--timeout <seconds>]
 ```
 
@@ -86,7 +89,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose` (prog
 
 - `--format` defaults to `md`, and to `json` when `--json` is given.
 - `--strategy` defaults to `auto`: read the pane, and use the network capture only if that fails. `dom` and `network` force one of the two.
-- `--timeout` defaults to 120 seconds for `transcript` and `probe`, 60 for `auth status`, 300 for `auth login`, 600 for `video` and 1800 for `segments` (which downloads the video first when given an address).
+- `--timeout` defaults to 120 seconds for `transcript` and `probe`, 60 for `auth status`, 300 for `auth login`, 600 for `video` and `clip` and 1800 for `segments` (which downloads the video first when given an address).
 - With `--out`, the transcript goes to the file and the command reports the path, format, strategy and number of entries.
 
 ### Output rules
@@ -228,6 +231,15 @@ The JSON result names the strategy that produced the transcript, so that a calle
 
 Selectors and endpoints here depend on a page Microsoft may change; the capture hook needs only that the player uses Media Source Extensions, which is more stable than any selector.
 
+### Part of a recording
+
+`spm clip <address> --from --to` downloads only the requested part. The capture is the same, except that the player is moved to `--from` before it starts playing, and capture stops once the buffer reaches one second past `--to`. The player fetches the fragment that holds `--from`, which starts at the keyframe before it, so the captured tracks cover the range; they also hold the few seconds the player buffered on loading, before it was moved, and those are cut away. The joined capture keeps the recording's own timeline, so the range is then cut from it with the same times, exactly as `clip` cuts a local file (re-encoded by default, copied with `--copy`).
+
+- The time taken is set by the length of the range, not of the recording: about the range ÷ 16, plus 20–30 seconds to start the browser and cut. A 5-minute range of the 68-minute mock took 52 seconds in all, against about 4½ minutes to download the whole recording.
+- The result matches the same range cut from the full download: frames at the same times are identical (60 dB PSNR; one second off gives 20 dB) and the audio lines up (the difference is 34 dB below the signal).
+- An end past the recording's end is clamped to it; a start past the end is a usage error.
+- If nothing arrives from the start within a few seconds, the player is moved to the start again rather than nudged past it, so the first seconds are never skipped.
+
 ## Video segmentation
 
 `spm segments` marks what a recording shows when, so that a person or an agent can go straight to a part: the slides that were shown, or the stretch where someone demonstrates something. Every moment gets one label:
@@ -238,7 +250,7 @@ Selectors and endpoints here depend on a page Microsoft may change; the capture 
 | `SLIDES` | A presentation is shared. |
 | `DEMO` | An application, browser or desktop is shared to show something, including pauses while the presenter talks. |
 
-Inside slides segments, each distinct slide is listed with its time on screen, its builds (animation steps), whether it was shown before, and optionally a picture of it. With a transcript, every segment and slide carries the speakers and the text spoken while it was on screen. `spm clip` then cuts any time range out of the video.
+Inside slides segments, each distinct slide is listed with its time on screen, its builds (animation steps), whether it was shown before, and optionally a picture of it. With a transcript, every segment and slide carries the speakers and the text spoken while it was on screen. `spm clip` then cuts any time range out of the video, or downloads only that range from the recording's address.
 
 The input is a local video, or a recording's address: then the video is downloaded as by `spm video` (to a temporary file, unless `--video` names one) and the transcript is fetched as by `spm transcript`. A recording without a transcript is segmented without text.
 
@@ -534,6 +546,17 @@ The run was on a second machine, under a different Windows account than the one 
 
 **Result.** `spm transcript` ends in `no_transcript` (exit code 5) after about 29 seconds with every strategy: the 25-second wait for the pane, not an empty list. `spm segments` given the address continues without text.
 
+### 2026-12-25: clipping by address, and an AAC encoder hang
+
+**Question.** Can `spm clip` download only the requested part of a recording, and is the result the same as cutting the full download?
+
+**Setup.** Mock 12 (68 minutes), range 40:00–45:00; Mock 11 (2:41), ranges at the very start, past the end, and with `--copy`.
+
+**Result.**
+- Moving the player to the start of the range before playing works: the player fetches from there, and the capture covers the range. The 5-minute range took 52 seconds; the whole recording takes about 4½ minutes.
+- The clip matches the same range cut from the full download, frame for frame and with the audio in line (see [Part of a recording](#part-of-a-recording)). A full `spm video` download after the change is byte-identical to the one before.
+- Cutting the first 20 seconds of Mock 11 never finished, from the address and from the local file alike: ffmpeg 9.1's AAC encoder, with its default coder (`twoloop`), stops advancing at 13.4 seconds of that recording's audio and spins. Decoding the audio is fine and it holds no invalid samples; the `fast` coder encodes it without trouble. `clip` now re-encodes audio with `-aac_coder fast`, and kills ffmpeg if the command is cancelled.
+
 ## Implementation status
 
 | Part | State |
@@ -547,7 +570,7 @@ The run was on a second machine, under a different Windows account than the one 
 | Formats `json`, `vtt`, `md` | Done. |
 | Video download (`video`) | Done; twelve recordings, two tracks each. Needs ffmpeg. |
 | Segmentation (`segments`) | Done; scored on ten mock recordings. Needs ffmpeg. |
-| Clips (`clip`) | Done. Needs ffmpeg. |
+| Clips (`clip`) | Done, from a local file or from an address (only the range is downloaded). Needs ffmpeg. |
 
 ## Open questions
 

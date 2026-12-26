@@ -46,29 +46,36 @@ public static class MediaCaptureScript
     /// <summary>Takes the queued fragments and empties the queue. Returns a JSON array of <c>{ i, b }</c>.</summary>
     public const string Drain = "() => { const q = window.__spmCap.q; window.__spmCap.q = []; return JSON.stringify(q); }";
 
-    /// <summary>Reports playback state: current time, the furthest buffered second, and whether paused.</summary>
+    /// <summary>
+    /// Reports playback state: current time, the buffered ranges as <c>[start, end]</c> pairs, and
+    /// whether paused.
+    /// </summary>
     public const string State = """
         () => {
           const v = document.querySelector('video');
           if (!v) return JSON.stringify({ missing: true });
-          const ends = [];
-          for (let i = 0; i < v.buffered.length; i++) ends.push(v.buffered.end(i));
+          const ranges = [];
+          for (let i = 0; i < v.buffered.length; i++) ranges.push([v.buffered.start(i), v.buffered.end(i)]);
           return JSON.stringify({
             time: v.currentTime,
             duration: v.duration,
-            end: ends.length ? Math.max.apply(null, ends) : 0,
+            ranges,
             paused: v.paused,
             unsupported: !!window.__spmCap.unsupported,
           });
         }
         """;
 
-    /// <summary>Mutes the player and starts it playing at the given rate.</summary>
+    /// <summary>
+    /// Mutes the player, moves it to <c>start</c> seconds (when above zero), and starts it playing
+    /// at <c>rate</c>.
+    /// </summary>
     public const string Play = """
-        (rate) => {
+        ({ rate, start }) => {
           const v = document.querySelector('video');
           if (!v) return;
           v.muted = true;
+          if (start > 0) v.currentTime = start;
           v.playbackRate = rate;
           const p = v.play();
           if (p && p.catch) p.catch(() => {});
