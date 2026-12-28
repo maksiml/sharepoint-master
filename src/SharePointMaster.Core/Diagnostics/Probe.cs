@@ -26,7 +26,12 @@ public sealed record ProbeResult(
     ProbeListState? Before,
     ProbeListState? AfterScroll,
     bool? Virtualised,
-    IReadOnlyList<ProbeRequest> Requests);
+    IReadOnlyList<ProbeRequest> Requests,
+    string? PaneOnLoad,
+    string? OpenAttempt,
+    IReadOnlyList<ButtonState> TranscriptButtons,
+    IReadOnlyList<ButtonState> TranscriptLabels,
+    string? SideRail);
 
 /// <summary>
 /// Diagnostic: opens a recording and records how its transcript pane is built and what the player requests.
@@ -100,12 +105,43 @@ public static partial class Probe
         }
 
         var paneFound = false;
+        string? paneOnLoad = null, openAttempt = null, sideRail = null;
+        IReadOnlyList<ButtonState> buttons = [], labels = [];
         if (signedIn)
         {
             try
             {
-                await page.Locator(PaneSelectors.ScrollContainer).First
+                await page.Locator(PaneSelectors.Video).First
                     .WaitForAsync(new() { Timeout = Math.Min(45000, Navigation.RemainingMs(deadline)) });
+
+                // Give a pane that opens by default time to show, then record how the Transcript
+                // button looks before anything is clicked.
+                var until = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+                while (!await PaneOpener.PaneVisibleAsync(page) && DateTime.UtcNow < until) await page.WaitForTimeoutAsync(500);
+                var visible = await PaneOpener.PaneVisibleAsync(page);
+                paneOnLoad = visible ? "open" : "closed";
+
+                var candidates = await PaneOpener.FindAsync(page);
+                buttons = [.. candidates.Select(c => c.State)];
+                labels = await LabelsAsync(page);
+                if (await SaveSideRailAsync(page, candidates, Path.Combine(outDir, "side-rail.html"), ct)) sideRail = "side-rail.html";
+
+                openAttempt = (await PaneOpener.TryOpenAsync(page)).Result.ToString();
+                log($"probe: pane {paneOnLoad} on load; {openAttempt}");
+            }
+            catch (TimeoutException)
+            {
+                log("probe: the player did not load");
+            }
+            catch (PlaywrightException ex)
+            {
+                log("probe: could not look at the Transcript button: " + BrowserSession.FirstLine(ex.Message));
+            }
+
+            try
+            {
+                await page.Locator(PaneSelectors.ScrollContainer).First
+                    .WaitForAsync(new() { Timeout = Math.Max(1, Math.Min(30000, Navigation.RemainingMs(deadline))) });
                 paneFound = true;
                 await page.WaitForTimeoutAsync(2000);
             }
@@ -137,11 +173,12 @@ public static partial class Probe
                      ("listItem", PaneSelectors.ListItem),
                      ("speaker", PaneSelectors.Speaker),
                      ("timestamp", PaneSelectors.Timestamp),
-                     ("transcriptButton", PaneSelectors.TranscriptButton),
                  })
         {
             matches[name] = await page.Locator(selector).CountAsync();
         }
+
+        matches["transcriptButton"] = buttons.Count;
 
         try
         {
@@ -176,7 +213,12 @@ public static partial class Probe
             before,
             after,
             before is { SetSize: { } size } ? before.RowsInDom < size : null,
-            [.. requests]);
+            [.. requests],
+            paneOnLoad,
+            openAttempt,
+            buttons,
+            labels,
+            sideRail);
 
         await File.WriteAllTextAsync(Path.Combine(outDir, "summary.json"),
             JsonSerializer.Serialize(result, TranscriptFormatter.JsonOptions), ct);
@@ -208,6 +250,75 @@ public static partial class Probe
 
         // Markup carries short-lived tokens, for example in the addresses of profile pictures.
         await File.WriteAllTextAsync(path, TokenPattern().Replace(html, "$1=REDACTED"), ct);
+    }
+
+    /// <summary>
+    /// Elements outside the transcript list whose label mentions "transcript", or whose own text is
+    /// exactly "Transcript": the controls around the pane, whatever their role. If the button is
+    /// renamed or loses its role, it shows up here. Only labels and attributes are kept.
+    /// </summary>
+    private static async Task<IReadOnlyList<ButtonState>> LabelsAsync(IPage page)
+    {
+        var json = await page.EvaluateAsync<string>("""
+            (s) => {
+              const out = [];
+              for (const el of document.querySelectorAll('*')) {
+                if (el.closest(s.scroll)) continue;
+                const label = el.getAttribute('aria-label') || '';
+                const own = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+                if (!/transcript/i.test(label) && !/^transcript$/i.test(own)) continue;
+                const r = el.getBoundingClientRect();
+                const style = getComputedStyle(el);
+                out.push({
+                  tag: el.tagName.toLowerCase(), role: el.getAttribute('role'), label: label || null,
+                  text: own.slice(0, 60) || null,
+                  expanded: el.getAttribute('aria-expanded'), pressed: el.getAttribute('aria-pressed'),
+                  selected: el.getAttribute('aria-selected'), checked: el.getAttribute('aria-checked'),
+                  inPane: !!el.closest(s.pane),
+                  visible: r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none',
+                });
+                if (out.length >= 40) break;
+              }
+              return JSON.stringify(out);
+            }
+            """, new { scroll = PaneSelectors.ScrollContainer, pane = PaneSelectors.Pane });
+        return JsonSerializer.Deserialize<List<ButtonState>>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    }
+
+    /// <summary>
+    /// Saves the markup of the side rail: the nearest container of the Transcript button (or, if
+    /// none was found, of a visible element reading "Transcript" outside the pane) that holds at
+    /// least three controls. Tokens are removed. Returns false if there was nothing to save.
+    /// </summary>
+    private static async Task<bool> SaveSideRailAsync(IPage page,
+        IReadOnlyList<(ILocator Element, ButtonState State)> candidates, string path, CancellationToken ct)
+    {
+        const string RailScript = """
+            (el) => {
+              const controls = 'button, [role="menuitem"], [role="tab"], [role="menuitemcheckbox"], [role="switch"]';
+              let node = el;
+              for (let i = 0; i < 8 && node.parentElement; i++) {
+                node = node.parentElement;
+                if (node.querySelectorAll(controls).length >= 3) return node.outerHTML;
+              }
+              return el.outerHTML;
+            }
+            """;
+
+        var index = PaneOpener.Pick([.. candidates.Select(c => c.State)]);
+        ILocator? anchor = index >= 0 ? candidates[index].Element : null;
+        if (anchor is null)
+        {
+            var text = page.GetByText(PaneSelectors.TranscriptButtonName, new() { Exact = true })
+                .Filter(new() { Visible = true });
+            if (await text.CountAsync() > 0) anchor = text.First;
+        }
+
+        if (anchor is null) return false;
+        var html = await anchor.EvaluateAsync<string>(RailScript);
+        if (html.Length > 200_000) html = html[..200_000];
+        await File.WriteAllTextAsync(path, TokenPattern().Replace(html, "$1=REDACTED"), ct);
+        return true;
     }
 
     /// <summary>Addresses carry tokens in their query; the path is enough to identify a request.</summary>

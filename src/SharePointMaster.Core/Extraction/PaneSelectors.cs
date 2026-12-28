@@ -34,8 +34,14 @@ public static class PaneSelectors
     /// <summary>Group around one entry; its aria-label reads "Speaker 0 minutes 23 seconds".</summary>
     public const string EntryGroup = "[role='group']";
 
-    /// <summary>The button in the side rail that opens the pane.</summary>
-    public const string TranscriptButton = "button[role='menuitem'][aria-label='Transcript']";
+    /// <summary>
+    /// The accessible name of the side-rail button that opens and closes the pane. It is found by
+    /// role and this exact name (see <see cref="PaneOpener"/>), not by one CSS selector: in the
+    /// recorded tenant it is <c>button[role='menuitem'][aria-label='Transcript']</c> with
+    /// <c>aria-expanded</c>, in both states, but in another tenant that selector matched nothing.
+    /// The exact name leaves out "Close Transcript" and the pane's own "Transcript" heading.
+    /// </summary>
+    public const string TranscriptButtonName = "Transcript";
 
     /// <summary>
     /// Text of the pages SharePoint shows instead of the player: "This item might not exist or is

@@ -195,6 +195,7 @@ segmentsCommand.SetAction((parse, ct) => Run(parse, async context =>
 
     SegmentationResult result;
     string? videoPath = null;
+    string? transcriptError = null;
     if (File.Exists(input))
     {
         Ffmpeg.Locate();
@@ -222,6 +223,13 @@ segmentsCommand.SetAction((parse, ct) => Run(parse, async context =>
                 catch (SpmException ex) when (ex.Code is ExitCode.NoTranscript)
                 {
                     context.Log("segments: the recording has no transcript; continuing without one");
+                }
+                catch (SpmException ex) when (ex.Code is ExitCode.Error or ExitCode.Timeout)
+                {
+                    // The video is already analysable; a transcript that could not be read should
+                    // not throw that work away. Say so, on standard error and in the JSON result.
+                    transcriptError = ex.Message;
+                    Console.Error.WriteLine($"warning: could not read the transcript, continuing without it: {ex.Message}");
                 }
             }
 
@@ -259,6 +267,7 @@ segmentsCommand.SetAction((parse, ct) => Run(parse, async context =>
             slides = slidesDir,
             video = videoPath,
             transcript = result.TranscriptStrategy is not null,
+            transcriptError,
         },
         $"Wrote {result.Segments.Count} segments and {result.Slides.Count} slides to {outPath}.");
 }));
@@ -371,7 +380,17 @@ probeCommand.SetAction((parse, ct) => Run(parse, async context =>
         .AppendLine($"Sign-in mode:   {result.Mode}")
         .AppendLine($"Signed in:      {YesNo(result.SignedIn)}")
         .AppendLine($"Player loaded:  {YesNo(result.PlayerLoaded)}")
+        .AppendLine($"Pane on load:   {result.PaneOnLoad ?? "unknown"}")
+        .AppendLine($"Open attempt:   {result.OpenAttempt ?? "none"}")
         .AppendLine($"Pane found:     {YesNo(result.PaneFound)}");
+    lines.AppendLine($"Transcript buttons: {result.TranscriptButtons.Count}");
+    foreach (var b in result.TranscriptButtons)
+    {
+        lines.AppendLine($"  <{b.Tag}> role={b.Role ?? "-"} label={b.Label ?? "-"} expanded={b.Expanded ?? "-"} pressed={b.Pressed ?? "-"}"
+                         + $" selected={b.Selected ?? "-"} visible={YesNo(b.Visible)} inPane={YesNo(b.InPane)}");
+    }
+
+    if (result.SideRail is { } rail) lines.AppendLine($"Side rail:      {rail}");
     if (result.Before is { } before)
     {
         lines.AppendLine($"Rows in DOM:    {before.RowsInDom} of {before.SetSize?.ToString() ?? "?"}"

@@ -27,6 +27,20 @@ public static class TranscriptExtractor
     /// </summary>
     private static readonly TimeSpan PaneGrace = TimeSpan.FromSeconds(25);
 
+    /// <summary>How often to look for the Transcript button while the pane is closed.</summary>
+    private static readonly TimeSpan LookInterval = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>
+    /// How long after a click before clicking again, and how many clicks at most: a pane still
+    /// rendering after a click must not be clicked closed again.
+    /// </summary>
+    private static readonly TimeSpan ClickInterval = TimeSpan.FromSeconds(6);
+
+    private const int MaxClicks = 3;
+
+    /// <summary>How long after the player loads a missing Transcript button is worth a log line.</summary>
+    private static readonly TimeSpan MissingAfter = TimeSpan.FromSeconds(5);
+
     public static async Task<Transcript> ExtractAsync(IPage page, ExtractOptions options, CancellationToken ct = default)
     {
         var log = options.Log ?? (_ => { });
@@ -107,7 +121,11 @@ public static class TranscriptExtractor
         ExtractionStrategy strategy, DateTime deadline, Action<string> log, CancellationToken ct)
     {
         DateTime? playerSeen = null;
+        var lastAttempt = DateTime.MinValue;
         var lastClick = DateTime.MinValue;
+        var clicks = 0;
+        var buttonFound = false;
+        var missingLogged = false;
 
         while (true)
         {
@@ -118,8 +136,9 @@ public static class TranscriptExtractor
 
             try
             {
+                // A closed pane may keep its rows in the page, hidden: only a visible list counts.
                 if (strategy != ExtractionStrategy.Network
-                    && await PaneReader.SnapshotAsync(page) is { Rows.Count: > 0 })
+                    && await PaneReader.SnapshotAsync(page) is { Rows.Count: > 0, ClientHeight: > 0 })
                 {
                     log("pane: transcript list is on the page");
                     return true;
@@ -137,11 +156,28 @@ public static class TranscriptExtractor
                         "The recording does not exist, or the signed-in user may not view it.");
                 }
 
-                if (playerSeen is not null && DateTime.UtcNow - lastClick > TimeSpan.FromSeconds(4)
-                    && await OpenPaneAsync(page))
+                // The pane may be closed on load; then the player does not fetch the transcript
+                // either, so open it whatever the strategy. A few tries, spaced so that a pane
+                // still rendering after a click is not clicked closed again.
+                if (playerSeen is not null && clicks < MaxClicks
+                    && DateTime.UtcNow - lastAttempt > LookInterval && DateTime.UtcNow - lastClick > ClickInterval)
                 {
-                    lastClick = DateTime.UtcNow;
-                    log("pane: opened with the Transcript button");
+                    lastAttempt = DateTime.UtcNow;
+                    var attempt = await PaneOpener.TryOpenAsync(page);
+                    buttonFound |= attempt.Button is not null;
+                    switch (attempt.Result)
+                    {
+                        case PaneOpenResult.Clicked:
+                            clicks++;
+                            lastClick = DateTime.UtcNow;
+                            log($"pane: opened with the Transcript button ({attempt.Button!.Tag}, role {attempt.Button.Role ?? "none"})");
+                            break;
+                        // The side rail renders after the video; only a lasting absence is news.
+                        case PaneOpenResult.ButtonNotFound when !missingLogged && DateTime.UtcNow - playerSeen > MissingAfter:
+                            missingLogged = true;
+                            log("pane: closed, and no Transcript button was found");
+                            break;
+                    }
                 }
             }
             catch (PlaywrightException)
@@ -159,8 +195,14 @@ public static class TranscriptExtractor
                 if (DateTime.UtcNow - playerSeen > PaneGrace)
                 {
                     if (strategy != ExtractionStrategy.Dom && capture.Entries is not null) return false;
-                    throw new SpmException(ExitCode.NoTranscript,
-                        "The player loaded, but no transcript is shown for this recording.");
+                    var listing = capture.Listing;
+                    if (listing is null && capture.Entries is { Count: > 0 })
+                    {
+                        // The player fetched the document itself: that too shows a transcript exists.
+                        listing = new TranscriptListing(1, null);
+                    }
+
+                    throw NotShown(listing, buttonFound, clicks);
                 }
             }
 
@@ -176,15 +218,26 @@ public static class TranscriptExtractor
         }
     }
 
-    /// <summary>Clicks the Transcript button if the pane is closed. Returns true if it clicked.</summary>
-    private static async Task<bool> OpenPaneAsync(IPage page)
+    /// <summary>
+    /// The error when the player has loaded but no transcript showed within the grace period.
+    /// It is <c>no_transcript</c> only without evidence of one; when the player's own listing
+    /// says the recording has a transcript, the pane failed, which is an error to report.
+    /// </summary>
+    internal static SpmException NotShown(TranscriptListing? listing, bool buttonFound, int clicks)
     {
-        var button = page.Locator(PaneSelectors.TranscriptButton).First;
-        if (await button.CountAsync() == 0) return false;
-        if (await button.GetAttributeAsync("aria-expanded") == "true") return false;
+        if (listing is not { Count: > 0 })
+        {
+            return new SpmException(ExitCode.NoTranscript, "The player loaded, but no transcript is shown for this recording.");
+        }
 
-        await button.ClickAsync(new() { Timeout = 3000 });
-        return true;
+        var reason = clicks > 0
+            ? "the Transcript button was clicked, but the pane did not show the transcript"
+            : buttonFound
+                ? "the transcript pane did not show it"
+                : "the transcript pane is closed, and no Transcript button was found";
+        return new SpmException(ExitCode.Error,
+            $"The recording has a transcript, but {reason}. The player's page may have changed; "
+            + "run 'spm probe <address>' and see transcriptButtons and side-rail.html in its output.");
     }
 
     private static async Task<string?> TitleAsync(IPage page)

@@ -158,7 +158,7 @@ For machines where silent sign-in stops at the sign-in page: a device that is no
 
 The extractor reads the transcript from the transcript pane of the player, the same text a person sees.
 
-1. Wait for the player, then for the transcript pane. In the test the pane was open by default; if it is closed, open it with the Transcript button.
+1. Wait for the player, then for the transcript pane. In the recorded tenant the pane opens by default; in another it opened closed, and then the player does not even fetch the transcript. If the pane is closed, open it with the Transcript button (see [Opening the pane](#opening-the-pane)).
 2. Read the entries that are rendered: speaker, time and text.
 3. Scroll the pane by somewhat less than its height, wait for the list to settle, and read again.
 4. Stop when the end of the list is reached and a further scroll yields no new entries.
@@ -174,7 +174,7 @@ What the page looks like (recorded 2026-12-24; all selectors are in `PaneSelecto
 | Spoken row | `[data-transcript-copy-field='text']` | Carries `data-transcript-entry-id`. Meeting events ("started transcription") are rows too, but do not match. |
 | Entry group | closest `[role='group']` | Its `aria-label` reads `Speaker 0 minutes 23 seconds`. |
 | Speaker header | `[data-transcript-copy-field='speaker']`, `[data-transcript-copy-field='timestamp']` | Present only on the first entry of a speaker group. |
-| Open the pane | `button[role='menuitem'][aria-label='Transcript']` | `aria-expanded` tells whether the pane is open. **Unverified** in use: the pane was always open. |
+| Open the pane | role and exact accessible name `Transcript` | Verified here (2026-12-28): `button[role='menuitem'][aria-label='Transcript']`, with `aria-expanded` `true` or `false`, the same markup in both states. In another tenant that selector matched nothing; see [Opening the pane](#opening-the-pane). |
 
 - **The list is virtualised.** With 217 rows, 55 were in the DOM. A list of 39 rows was in the DOM whole.
 - **Completeness is checked, not assumed.** The extractor collects rows by position until it has as many as `aria-setsize` states. If a pass ends short, it reads once more with longer pauses; if it is still short, the pane read counts as failed. A partial transcript is never returned.
@@ -185,11 +185,20 @@ What the page looks like (recorded 2026-12-24; all selectors are in `PaneSelecto
 
 Selectors depend on a page that Microsoft may change. They live in one class so that they can be fixed in one place.
 
+### Opening the pane
+
+The Transcript button is found by role and accessible name rather than by one CSS selector: any element with a button-like role (menu item, button, tab, menu item checkbox or radio, switch, checkbox) named exactly `Transcript`, visible and outside the pane. The exact name leaves out the pane's "Close Transcript" button and its "Transcript" heading. (`PaneOpener`.)
+
+- **Open or closed.** A closed pane may stay in the page, hidden — in the recorded tenant `#OneTranscript` and its rows are still there after the pane is closed — so the pane counts as open only when it is **visible**, and the list counts as ready only when it is visible too. Otherwise the button's own toggle state decides (`aria-expanded`, `aria-pressed`, `aria-selected` or `aria-checked`), and only a closed pane is clicked.
+- **Clicks.** The button is looked for every 1.5 seconds once the player has loaded, whatever the strategy (a closed pane also means no transcript request for the network capture). After a click, the next is at least 6 seconds later, and there are at most three, so that a pane still rendering is not clicked closed again.
+- **Logging.** `--verbose` says when the pane was opened, and with what element; if no button turns up within 5 seconds of the player, it says so once.
+- Verified here by closing the pane from a page script as soon as it showed, before the extractor looked: the extractor reopened it and read the full list in 6 seconds. With the button's role and name also stripped, it failed with the error below.
+
 ### Strategy 2: network capture (fallback)
 
 Used when the pane cannot be read: a selector matches nothing, or the scroll ends without entries although a transcript exists.
 
-The player requests the transcript from SharePoint when the page loads. The extractor registers a response listener before navigation, and keeps the body of the matching response in case it is needed.
+The player requests the transcript from SharePoint when the page loads, **if the pane is open**. With the pane closed it requests only the list of transcripts, not the document; so this fallback, too, depends on opening the pane. The extractor registers a response listener before navigation, and keeps the body of the matching response in case it is needed.
 
 - **Verified:** on page load the player requests `…/_api_cached/v2.1/drives/{driveId}/items/{itemId}/cdnmedia/transcripts`, and gets status 200 in a headless session. The listener matches on `/transcripts` in the path of a `v2.1/drives/…/items/…` address.
 - That first request could not be read (the browser had discarded the body). Two others can:
@@ -206,7 +215,8 @@ The JSON result names the strategy that produced the transcript, so that a calle
 | --- | --- |
 | Redirect to the sign-in host | `auth_required` |
 | Access-denied page, or a player page reading "This item might not exist or is no longer available" or "You don't have access" (English text only) | `access_denied` |
-| Player loaded, and the list of transcripts is empty or no transcript appears within 25 seconds | `no_transcript` |
+| Player loaded, and the list of transcripts is empty, or no transcript appears within 25 seconds and nothing shows that one exists | `no_transcript` |
+| Player loaded and the player's list of transcripts (or its transcript request) shows one exists, but no transcript appears within 25 seconds | `error`, saying why (pane closed and no button found, or button clicked but nothing shown) and pointing to `spm probe` |
 | Nothing conclusive before `--timeout` | `timeout` |
 
 ## Video download
@@ -255,7 +265,7 @@ Selectors and endpoints here depend on a page Microsoft may change; the capture 
 
 Inside slides segments, each distinct slide is listed with its time on screen, its builds (animation steps), whether it was shown before, and optionally a picture of it. With a transcript, every segment and slide carries the speakers and the text spoken while it was on screen. `spm clip` then cuts any time range out of the video, or downloads only that range from the recording's address.
 
-The input is a local video, or a recording's address: then the video is downloaded as by `spm video` (to a temporary file, unless `--video` names one) and the transcript is fetched as by `spm transcript`. A recording without a transcript is segmented without text.
+The input is a local video, or a recording's address: then the video is downloaded as by `spm video` (to a temporary file, unless `--video` names one) and the transcript is fetched as by `spm transcript`. A recording without a transcript is segmented without text. If the transcript cannot be read (an error or a timeout, not just none), the video is segmented anyway: a warning goes to standard error and the JSON result carries `transcriptError`.
 
 **Why from the pixels.** The player offers no record of who shared what when. Its item metadata has the recording's start and end and nothing else, and the table of contents is off for meeting recordings. The request named `cdnmedia/timelineeventstream` is not a list of events: it returns 16 bytes, the segment key, and is never used. Teams' own layout is regular enough to read instead.
 
@@ -358,7 +368,8 @@ Understood.
 
 A diagnostic command, for when the page has changed and the extractor fails. It opens a recording and writes to a local directory:
 
-- `summary.json`: the outcome of sign-in, the hosts the navigation passed, how many elements each selector matches, the state of the list before and after one scroll step (rows in the DOM, their positions, the length of the list, scroll heights), and every request whose address mentions transcripts,
+- `summary.json`: the outcome of sign-in, the hosts the navigation passed, how many elements each selector matches, the state of the list before and after one scroll step (rows in the DOM, their positions, the length of the list, scroll heights), and every request whose address mentions transcripts; also whether the pane was open on load, what opening it did (`AlreadyOpen`, `Clicked`, `ButtonNotFound`), every Transcript button candidate as found before any click (tag, role, label, toggle attributes, visible, inside the pane) and every other control whose label mentions transcripts,
+- `side-rail.html`: the markup of the side rail around the Transcript button (or around a visible "Transcript" label, if no button was found), with tokens removed — enough to fix the button lookup without a headed session,
 - `pane-before.html` and `pane-after-scroll.html`: the markup of the pane,
 - `response-N.bin`: the bodies of those requests, where the browser still had them,
 - `screenshot.png`.
@@ -378,7 +389,7 @@ No HAR file is written: it would hold the session cookies. Tokens in the saved m
 
 ## Testing
 
-- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the formatters and the classification of addresses; for segmentation, the classifier on synthetic feature sequences, the slide detector on synthetic frames (builds, revisits, overlays, loading screens), the outputs and the clip arguments; for video, the choice of tracks (lead-in dropped), the capture range and the length checks; and, when ffmpeg is installed, cuts of small generated files (an end past the input, a start past it, a file with an extra black pair of streams). Run with `dotnet test`.
+- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the formatters and the classification of addresses, the choice of Transcript button and its open state, and the choice between `no_transcript` and an error when the pane never shows; for segmentation, the classifier on synthetic feature sequences, the slide detector on synthetic frames (builds, revisits, overlays, loading screens), the outputs and the clip arguments; for video, the choice of tracks (lead-in dropped), the capture range and the length checks; and, when ffmpeg is installed, cuts of small generated files (an end past the input, a start past it, a file with an extra black pair of streams). Run with `dotnet test`.
 - **Manual acceptance:** `transcript` on each mock recording; compare the text with its control transcript (`*.control.vtt`). The 30-minute recording is the test that scrolling reaches the end.
 - **Segmentation scoring:** `tools/SharePointMaster.SegmentationEval` against the ground truth of the mock recordings (see [Video segmentation](#video-segmentation)). Rerun it after any change to the classifier or the slide detector.
 - Automated end-to-end tests against a live tenant are not planned.
@@ -573,6 +584,20 @@ The run was on a second machine, under a different Windows account than the one 
 
 **Unverified.** The fix has not yet been run in the tenant with the lead-in. If the player there reported the lead-in's length before the recording's, the capture follows the longer length once it appears, but a whole download could still stop early if the recording's length never appears during capture.
 
+### 2026-12-28: a transcript pane closed on load gave `no_transcript`
+
+**Question.** In another tenant, `spm transcript` ended in `no_transcript` for a recording that has a transcript the user can read, with every strategy. Why? (Investigated there by a separate agent; checked and fixed here.)
+
+**Result.**
+- There the transcript pane opens closed. The player then fetches only the list of transcripts (one), not the document, so the network capture had nothing either. `spm probe` there found the Transcript button visible in the side rail, but the selector `button[role='menuitem'][aria-label='Transcript']` matched nothing, and the extractor gave up silently on every try.
+- Here, the same selector matches the button with the pane open and closed alike (`aria-expanded` switches), so the markup differs between the tenants' players, and may change in any tenant.
+- Here, a closed pane stays in the page, hidden, rows included: the "pane present means open" check the investigation proposed would have treated it as open, and the old readiness check would have tried to read a hidden list.
+- The error was wrong as well: the player had listed one transcript, yet the command answered `no_transcript`, which tells a caller not to retry.
+
+**Fix.** Find the button by role and exact name; treat the pane as open only when visible; report an error, not `no_transcript`, when the player shows a transcript exists; have `spm probe` record the button candidates and the side rail; let `spm segments` go on without a transcript that cannot be read (see [Opening the pane](#opening-the-pane)). A direct request for the transcript document, bypassing the pane, was considered and left out: the utility takes what the player fetches.
+
+**Unverified.** Whether the lookup by role and name finds the button in the tenant with the failure. If not, `spm probe` there now records what it needs to fix it (`transcriptButtons`, `transcriptLabels`, `side-rail.html`), and the command fails with a message that says so.
+
 ## Implementation status
 
 | Part | State |
@@ -580,7 +605,7 @@ The run was on a second machine, under a different Windows account than the one 
 | CLI, exit codes, output rules | Done. |
 | Silent sign-in, `auth status` | Done. |
 | Stored session: `auth login`, `auth logout` | Done; sign-in by a person untested. |
-| `probe` | Done. |
+| `probe` | Done; records the Transcript button and side rail, and tries to open a closed pane. |
 | Pane extraction | Done. |
 | Network capture fallback | Done; tested by forcing it with `--strategy network`. |
 | Formats `json`, `vtt`, `md` | Done. |

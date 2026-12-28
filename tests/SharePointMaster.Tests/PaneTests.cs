@@ -1,3 +1,4 @@
+using SharePointMaster.Core;
 using SharePointMaster.Core.Extraction;
 
 namespace SharePointMaster.Tests;
@@ -171,5 +172,53 @@ public class ScrollMergerTests
         Assert.Null(merger.ExpectedRows);
         Assert.False(merger.IsComplete);
         Assert.Equal(["One.", "Two."], merger.Build().Select(e => e.Text));
+    }
+}
+
+public class PaneOpenerTests
+{
+    private static ButtonState Button(string? expanded = null, bool visible = true, bool inPane = false,
+        string? pressed = null, string? selected = null) =>
+        new("button", "menuitem", "Transcript", "Transcript", expanded, pressed, selected, null, inPane, visible);
+
+    [Fact]
+    public void The_button_reports_open_and_closed_by_its_toggle_state()
+    {
+        // As recorded: aria-expanded "true" with the pane open, "false" once it is closed.
+        Assert.True(PaneOpener.SaysOpen(Button(expanded: "true")));
+        Assert.False(PaneOpener.SaysOpen(Button(expanded: "false")));
+        Assert.False(PaneOpener.SaysOpen(Button()));
+        // Other players may use another toggle attribute.
+        Assert.True(PaneOpener.SaysOpen(Button(pressed: "true")));
+        Assert.True(PaneOpener.SaysOpen(Button(selected: "true")));
+    }
+
+    [Fact]
+    public void The_chosen_button_is_visible_and_outside_the_pane()
+    {
+        ButtonState[] candidates = [Button(inPane: true), Button(visible: false), Button()];
+        Assert.Equal(2, PaneOpener.Pick(candidates));
+        Assert.Equal(-1, PaneOpener.Pick([Button(inPane: true), Button(visible: false)]));
+        Assert.Equal(-1, PaneOpener.Pick([]));
+    }
+
+    [Fact]
+    public void A_transcript_the_listing_reports_but_the_pane_never_shows_is_an_error()
+    {
+        var error = TranscriptExtractor.NotShown(new TranscriptListing(1, "en-us"), buttonFound: false, clicks: 0);
+        Assert.Equal(ExitCode.Error, error.Code);
+        Assert.Contains("no Transcript button was found", error.Message);
+        Assert.Contains("spm probe", error.Message);
+
+        var clicked = TranscriptExtractor.NotShown(new TranscriptListing(1, "en-us"), buttonFound: true, clicks: 1);
+        Assert.Equal(ExitCode.Error, clicked.Code);
+        Assert.Contains("was clicked", clicked.Message);
+    }
+
+    [Fact]
+    public void Without_evidence_of_a_transcript_it_is_still_no_transcript()
+    {
+        Assert.Equal(ExitCode.NoTranscript, TranscriptExtractor.NotShown(null, buttonFound: false, clicks: 0).Code);
+        Assert.Equal(ExitCode.NoTranscript, TranscriptExtractor.NotShown(new TranscriptListing(0, null), true, 1).Code);
     }
 }
