@@ -1,9 +1,10 @@
-﻿using System.CommandLine;
+using System.CommandLine;
 using System.Text;
 using SharePointMaster.Cli;
 using SharePointMaster.Core;
 using SharePointMaster.Core.Browser;
 using SharePointMaster.Core.Diagnostics;
+using SharePointMaster.Core.Documents;
 using SharePointMaster.Core.Extraction;
 using SharePointMaster.Core.Formatting;
 using SharePointMaster.Core.Media;
@@ -351,6 +352,88 @@ clipCommand.SetAction((parse, ct) => Run(parse, async context =>
         humanToStdout: true);
 }));
 root.Subcommands.Add(clipCommand);
+
+// ---- doc ------------------------------------------------------------------------------------
+
+var docUrl = new Argument<string>("url") { Description = "Address of the Word document (a sharing link or the file's address)." };
+var docOut = new Option<string?>("--out")
+{
+    Description = "Directory to write into. The document gets a folder there: <name>/<name>.md and its pictures in <name>/images/. Default: the current directory.",
+};
+var docNoComments = new Option<bool>("--no-comments") { Description = "Leave out the comments." };
+var docNoImages = new Option<bool>("--no-images") { Description = "Do not save pictures; keep only their descriptions." };
+var docSaveCapture = new Option<string?>("--save-capture")
+{
+    Description = "Diagnostic: also save what the page showed as JSON, to convert again later. Contains the document's content.",
+};
+var docTimeout = TimeoutOption(600);
+
+var docCommand = new Command("doc",
+    "Converts a Word document opened in Word for the web to Markdown, with its pictures, notes and comments.");
+docCommand.Arguments.Add(docUrl);
+docCommand.Options.Add(docOut);
+docCommand.Options.Add(docNoComments);
+docCommand.Options.Add(docNoImages);
+docCommand.Options.Add(docSaveCapture);
+docCommand.Options.Add(docTimeout);
+docCommand.SetAction((parse, ct) => Run(parse, async context =>
+{
+    var url = Navigation.ValidateUrl(parse.GetValue(docUrl)!);
+    var comments = !parse.GetValue(docNoComments);
+
+    DocumentCapture capture;
+    await using (var session = await BrowserSession.OpenAsync(new BrowserOptions(context.Headed, Log: context.Log), ct))
+    {
+        capture = await DocumentReader.ReadAsync(session.Page, new DocumentOptions(url, Seconds(parse, docTimeout), comments, context.Log), ct);
+    }
+
+    if (parse.GetValue(docSaveCapture) is { } capturePath)
+    {
+        var full = Path.GetFullPath(capturePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        await File.WriteAllTextAsync(full, System.Text.Json.JsonSerializer.Serialize(capture), new UTF8Encoding(false), ct);
+        context.Log($"doc: capture saved to {full}");
+    }
+
+    var export = DocumentExporter.Write(capture, parse.GetValue(docOut), new MarkdownOptions(!parse.GetValue(docNoImages), comments));
+    var stats = export.Result.Stats;
+    if (comments && stats.CommentMarkers < stats.Comments)
+    {
+        context.Log($"doc: {stats.Comments - stats.CommentMarkers} comments could not be placed in the text; they are listed at the end");
+    }
+
+    if (comments && capture.CommentsRead && stats.CommentStarts > stats.Comments)
+    {
+        context.Log($"doc: the text marks {stats.CommentStarts} comments but the comments pane listed {stats.Comments}; some comments are missing");
+    }
+
+    context.Result(
+        new
+        {
+            ok = true,
+            @out = export.MarkdownPath,
+            folder = export.Folder,
+            title = capture.Title,
+            mode = capture.Mode,
+            pages = capture.PageCount ?? capture.Pages.Count,
+            words = capture.WordCount,
+            headings = stats.Headings,
+            paragraphs = stats.Paragraphs,
+            listItems = stats.ListItems,
+            tables = stats.Tables,
+            images = stats.Images,
+            imagesMissing = stats.ImagesMissing,
+            links = stats.Links,
+            footnotes = stats.Footnotes,
+            endnotes = stats.Endnotes,
+            comments = comments ? stats.Comments : (int?)null,
+            resolvedComments = comments ? stats.ResolvedComments : (int?)null,
+        },
+        $"Wrote {export.MarkdownPath} ({capture.Pages.Count} pages, {stats.Images} pictures"
+        + (comments ? $", {stats.Comments} comment threads" : "") + ").",
+        humanToStdout: true);
+}));
+root.Subcommands.Add(docCommand);
 
 // ---- probe ----------------------------------------------------------------------------------
 

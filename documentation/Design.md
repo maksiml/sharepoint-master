@@ -2,7 +2,7 @@
 
 A small command line utility for Windows that lets people and AI agents retrieve content from Microsoft SharePoint sites by automating a browser.
 
-This document covers retrieving a meeting recording, given its URL: its transcript, its video, and a map of what the video shows when (people, slides, a demo, and each slide). Documents and discovery of recordings are later phases. Microsoft Graph and Teams-specific content (chat, attendance) are out of scope.
+This document covers retrieving a meeting recording, given its URL: its transcript, its video, and a map of what the video shows when (people, slides, a demo, and each slide); and converting a Word document, given its URL, to Markdown with its pictures, notes and comments. Other document types and discovery of recordings are later phases. Microsoft Graph and Teams-specific content (chat, attendance) are out of scope.
 
 Status: implemented and tested against twelve mock recordings; see [Findings](#findings) and [Implementation status](#implementation-status). Items marked **Unverified** have not been observed on a real page.
 
@@ -41,9 +41,16 @@ The utility drives the installed Microsoft Edge through Playwright for .NET. The
    |                                      Formatter: json | vtt | md
    |
    +-- clip <url|file> ------------------> VideoDownloader, only the range (for an address)
-                                             |  then ffmpeg: cut the time range
+   |                                         |  then ffmpeg: cut the time range
+   |                                         v
+   |                                      MP4 file
+   |
+   +-- doc <url> ------------------------> DocumentReader: scroll Word for the web, keep each page's
+                                             |  HTML; note panel; comments pane
                                              v
-                                          MP4 file
+                                          DocumentCapture --> WordHtmlParser --> DocumentModel
+                                             |
+                                          MarkdownWriter: <name>.md + images/
 ```
 
 ## Technology
@@ -54,6 +61,7 @@ The utility drives the installed Microsoft Edge through Playwright for .NET. The
 | `Microsoft.Playwright` | Maintained by Microsoft, first-class .NET API, drives installed Edge with `Channel = "msedge"`. |
 | `System.CommandLine`   | Standard parser for .NET tools: help, validation, completions.                                  |
 | `System.Text.Json`     | JSON output and payload parsing, no extra dependency.                                           |
+| `AngleSharp`           | HTML parser for the pages Word for the web renders; reads them offline, so captures can be converted again. |
 | xUnit                  | Unit tests for parsing and formatting.                                                          |
 
 ## Solution layout
@@ -66,6 +74,7 @@ tests/
   SharePointMaster.Tests/        parser, formatter and segmentation tests, synthetic fixtures
 tools/
   SharePointMaster.SegmentationEval/  scores segmentation against ground truth (not shipped)
+  SharePointMaster.DocumentEval/      scores document conversion against the mock documents (not shipped)
 documentation/
 ```
 
@@ -82,6 +91,7 @@ spm video <url>      [--out <file-or-dir>] [--rate <speed>] [--timeout <seconds>
 spm segments <url|file> [--format json|vtt|md] [--out <file>] [--slides <dir>] [--transcript <file>]
                         [--video <file>] [--no-transcript] [--timeout <seconds>]
 spm clip <url|file>  --from <time> --to <time> --out <file> [--copy] [--timeout <seconds>]
+spm doc <url>        [--out <dir>] [--no-comments] [--no-images] [--save-capture <file>] [--timeout <seconds>]
 spm probe <url>      [--out <dir>] [--timeout <seconds>]
 ```
 
@@ -89,7 +99,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose` (prog
 
 - `--format` defaults to `md`, and to `json` when `--json` is given.
 - `--strategy` defaults to `auto`: read the pane, and use the network capture only if that fails. `dom` and `network` force one of the two.
-- `--timeout` defaults to 120 seconds for `transcript` and `probe`, 60 for `auth status`, 300 for `auth login`, 600 for `video` and `clip` and 1800 for `segments` (which downloads the video first when given an address).
+- `--timeout` defaults to 120 seconds for `transcript` and `probe`, 60 for `auth status`, 300 for `auth login`, 600 for `video`, `clip` and `doc`, and 1800 for `segments` (which downloads the video first when given an address).
 - With `--out`, the transcript goes to the file and the command reports the path, format, strategy and number of entries.
 
 ### Output rules
@@ -110,7 +120,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose` (prog
 | 1    | `error`         | Unexpected failure.                                                                                  |
 | 2    | `usage`         | Invalid arguments.                                                                                   |
 | 3    | `auth_required` | Silent sign-in did not succeed and there is no valid stored session. A person must run `auth login`. |
-| 4    | `access_denied` | The signed-in user cannot open the recording, or it does not exist. SharePoint shows one page for both. |
+| 4    | `access_denied` | The signed-in user cannot open the recording or document, or it does not exist. SharePoint shows one page for both. |
 | 5    | `no_transcript` | The recording has no transcript, or it is not shown to this user.                                    |
 | 6    | `timeout`       | The page or the transcript did not load in time.                                                     |
 | 7    | `busy`          | Another `spm` process holds the stored browser profile. Cannot occur in silent sign-in mode.         |
@@ -314,6 +324,47 @@ Ten mock recordings (Mocks 03–12) were made for this, each a genuine Teams rec
 - PowerPoint Live is recorded as still images: builds appear complete at once, so they are not reported.
 - Slide titles are not read; the transcript text is what makes slides searchable. Text recognition is a possible addition.
 
+## Document conversion
+
+`spm doc <url>` converts a Word document to Markdown. The test account typically may view the document but not download or print it, so the file itself is never fetched: the document is read from what Word for the web shows.
+
+### How it works
+
+1. **Open.** The address (the file's address or a sharing link) opens Word for the web in an editor frame (`WacFrame_Word_0`, `wordeditorframe.aspx`) in Viewing mode, or Editing mode for an account that may edit. An old `.doc` opens instead in the read-only viewer (`wordviewerframe.aspx`), which shows pages as pictures with no text; that is reported as an error. No access gives `access_denied`, as for recordings.
+2. **Read the pages.** Word paints each paragraph on a canvas but keeps a hidden copy of the text in the page (`p.ParagraphTextContent`, or `p.Paragraph` for paragraphs with pictures and fields), made for screen readers. That copy carries the structure: `role="heading"` with `aria-level`, the paragraph style (`data-ccp-parastyle`: Title, Subtitle, heading N, Quote, caption, toc N, List Bullet …), list markers as text with the indent as padding, the formatting of each run (bold, italic, underline, strikethrough, superscript, subscript, the font), links as `<a href>`, tables as `<table>` with `colspan`, `rowspan` and `aria-rowindex`, pictures as SVG with the image embedded as data and the alt text in `<desc>`, equations as Office Math markup, note marks, comment highlights, and tracked insertions and deletions. Word fills in only the pages near the screen, so the reader scrolls the document in a tall window and keeps the HTML of each page while it is on screen (a page leaving the screen is emptied gradually, and a half-emptied copy must not replace the complete one). At the end it goes back for any page it missed, and checks the count against Word's status bar ("Page N of M").
+3. **Notes.** The note text is not on the page. Clicking a footnote mark opens a note panel that shows one note at a time ("1 / 4") with Previous and Next buttons; the reader opens it from the first mark and steps through with Next. Endnotes have their own sequence, read the same way.
+4. **Comments.** The Comments button opens a pane of thread cards in document order, built only near view, so the reader scrolls it, expanding "N more replies". Each post gives its author, its time ("December 21, 2026 at 4:00 AM") and its HTML. A resolved thread is labelled "Resolved comment thread …".
+5. **Convert.** `WordHtmlParser` (AngleSharp) turns the pages into a model of blocks (paragraphs with their kind, list marker and indent; tables; rules) and inline runs (styled text, links, line breaks, pictures, note references, comment ends). `MarkdownWriter` writes the Markdown and the image files. The capture can be saved (`--save-capture`) and converted again later without a browser.
+
+Details that matter:
+
+- **Page furniture.** Headers, footers and page numbers repeat on every page and are left out. A paragraph split by a page break appears on both pages with the same id; the parts are joined, and the second part can start with the last line of the first, which is dropped. A table split by a page break is joined by row index; Word's repeated header row (`aria-hidden`) is dropped.
+- **Formatting the style implies** (italic in a quote, a caption, a heading 4) is not repeated as emphasis.
+- **Comment markers.** The highlight spans carry no thread id, so the n-th comment start in the document is the n-th thread in the pane (the pane lists threads in document order). The marker goes where the highlighted text ends; a resolved comment has no highlight, so its marker goes after the run where it starts. The "Pipe" classes only draw the bar in the margin.
+- **Pictures** are saved as Word sent them: at the image's own resolution, except that very large images arrive scaled down (a 4000-pixel photo arrived 1600 pixels wide). A cropped or turned picture is rendered in the page as it appears, at that resolution, and saved as rendered. Charts, SmartArt, shapes and text boxes arrive as rendered PNG images.
+- **Tracked changes** are shown accepted: deleted text is dropped, inserted text kept. Comments are kept, open and resolved.
+
+### Output
+
+A folder named after the document, which opens as it is in Obsidian (standard relative links, no wiki links), VS Code or GitHub:
+
+```
+Quarterly Plan/
+  Quarterly Plan.md
+  images/
+    image-01.jpg
+    image-02.png
+```
+
+The Markdown rules follow the mock document requirements: Title and Heading 1 as `#`, Subtitle in italics, `**bold**`, `*italic*`, `~~strike~~`, `<u>underline</u>`, `<sup>`/`<sub>`, monospace as code, consecutive monospace paragraphs as a fenced block, Quote as `>`, Shift+Enter as `<br>`, lists with the numbers Word shows (letters and roman numerals as numbers), GitHub pipe tables with merged cells left empty after the first, pictures as `![alt](images/image-NN.ext)`, footnotes as `[^1]` and endnotes as `[^i]`, a table of contents as a nested list without page numbers, equations as linear text, and comments as `[^cN]` footnotes under `## Comments` (`*(resolved)*` for resolved threads, replies indented). Characters that Markdown would read as markup are escaped.
+
+### Limits
+
+- The text inside text boxes and shapes is not in the page: they come out as their pictures only.
+- Overlapping comments: where one comment starts inside another, the outer one is taken to end where Word next splits the text. Word splits text at comment boundaries, so this is usually right, but a formatting change inside the overlap is also a split.
+- A line break inside a comment is not kept (the pane does not show it in its markup).
+- Old `.doc` files are not supported (the read-only viewer has no text layer).
+- Long documents take time: Word fills in pages only as they come into view, so every page is scrolled past (a 301-page document takes about two minutes).
 ## Data model
 
 ```csharp
@@ -380,18 +431,19 @@ No HAR file is written: it would hold the session cookies. Tokens in the saved m
 
 ## Privacy and security
 
-- Transcripts and videos go only where the user directs them: standard output, or the named file (the video defaults to `<title>.mp4` in the current directory).
+- Transcripts, videos and documents go only where the user directs them: standard output, or the named file or directory (the video defaults to `<title>.mp4`, a document to a `<name>` folder, in the current directory). `spm doc --save-capture` writes what the page showed, which contains the document.
 - The profile directory holds session cookies. It is in the user's profile, protected by Windows file permissions, and removed by `auth logout`.
 - No telemetry. The only network traffic is the browser talking to Microsoft's sign-in and the SharePoint site.
 - Test fixtures are synthetic or sanitised. Real transcripts, videos, slide images, segmentation results, ground-truth files and probe captures are never committed.
 - `spm segments` given an address keeps the downloaded video only where `--video` says; otherwise it is written to a temporary directory and deleted when the command ends. Slide images go only to the `--slides` directory. Analysis frames stay in memory.
-- The utility retrieves what the session is shown — the transcript on the page, the video as it plays — and nothing the session is not shown. It does not break encryption or recover access it was refused: `spm video` keeps the frames the player itself decrypts for display, and never reads the decryption key. A recording the user cannot view yields `access_denied`.
+- The utility retrieves what the session is shown — the transcript on the page, the video as it plays, the document as Word for the web displays it — and nothing the session is not shown. `spm doc` does not download the file, so it works where download and print are blocked, and reads only what the page renders. It does not break encryption or recover access it was refused: `spm video` keeps the frames the player itself decrypts for display, and never reads the decryption key. A recording the user cannot view yields `access_denied`.
 
 ## Testing
 
-- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the formatters and the classification of addresses, the choice of Transcript button and its open state, and the choice between `no_transcript` and an error when the pane never shows; for segmentation, the classifier on synthetic feature sequences, the slide detector on synthetic frames (builds, revisits, overlays, loading screens), the outputs and the clip arguments; for video, the choice of tracks (lead-in dropped), the capture range and the length checks; and, when ffmpeg is installed, cuts of small generated files (an end past the input, a start past it, a file with an extra black pair of streams). Run with `dotnet test`.
+- **Unit tests:** reading of labels and times, removal of duplicates and ordering of scroll batches, the payload parser, the formatters and the classification of addresses, the choice of Transcript button and its open state, and the choice between `no_transcript` and an error when the pane never shows; for segmentation, the classifier on synthetic feature sequences, the slide detector on synthetic frames (builds, revisits, overlays, loading screens), the outputs and the clip arguments; for video, the choice of tracks (lead-in dropped), the capture range and the length checks; and, when ffmpeg is installed, cuts of small generated files (an end past the input, a start past it, a file with an extra black pair of streams). For documents, the parser and Markdown writer on hand-written markup in the shape Word renders (styles, runs, lists, merged and split tables, split paragraphs, pictures, notes, comment highlights, equations, dates). Run with `dotnet test`.
 - **Manual acceptance:** `transcript` on each mock recording; compare the text with its control transcript (`*.control.vtt`). The 30-minute recording is the test that scrolling reaches the end.
 - **Segmentation scoring:** `tools/SharePointMaster.SegmentationEval` against the ground truth of the mock recordings (see [Video segmentation](#video-segmentation)). Rerun it after any change to the classifier or the slide detector.
+- **Document scoring:** `tools/SharePointMaster.DocumentEval` converts saved captures (`spm doc --save-capture`) and compares them with the expected Markdown and the `checks` of each mock document's truth file (see [Document conversion](#document-conversion)). Captures convert offline, so parser changes can be scored without a browser.
 - Automated end-to-end tests against a live tenant are not planned.
 
 ## Findings
@@ -598,6 +650,24 @@ The run was on a second machine, under a different Windows account than the one 
 
 **Unverified.** Whether the lookup by role and name finds the button in the tenant with the failure. If not, `spm probe` there now records what it needs to fix it (`transcriptButtons`, `transcriptLabels`, `side-rail.html`), and the command fails with a message that says so.
 
+### 2026-12-31: Word documents, against fifteen mock documents
+
+**Question.** Can a Word document the account may only view be converted to Markdown from what Word for the web shows, with its formatting, pictures, notes and comments? (Fifteen mock documents, each with the expected Markdown, its pictures and a truth file of checks: text formatting, lists, tables, pictures and objects, notes, comments and tracked changes, four access variants, unusual characters, a 301-page document, an empty document and an old `.doc`.)
+
+**Result.** Every document opened headless in Viewing mode, except the one the account may edit, which opened in Editing mode with the same markup. Scored with `SharePointMaster.DocumentEval` against the expected Markdown: 2860 of 2865 lines and 199 of 202 checks. Ten documents match line for line, and the 301-page document is read in about two minutes. The account without access gets `access_denied`, and the `.doc` gets an error naming the read-only viewer. The five lines that differ:
+- 3 lines: the text inside a text box and two shapes. It is not in the page, only in their pictures.
+- 1 line: a line break inside a comment. The pane's markup has none.
+- 1 line: an expected file kept a non-breaking space that the requirements say becomes a normal space.
+
+What it took:
+- **Comment highlights.** Word marks commented text only once it has loaded the comments. Pages read before that show open comments without highlight, like resolved ones, so the markers were put in the wrong places. Opening the pane before reading the pages loads them. The threads are still read last, because a pane opened straight after load can list only some of them (6 of 10 in one run).
+- **Two paragraph forms.** Word renders a paragraph either as canvas text (`p.ParagraphTextContent`) or as HTML (`p.Paragraph`, inside `.OutlineElement`), and which form a paragraph gets varies from run to run. In the HTML form, part of a list item's indent is on its wrapper `div`.
+- **Page breaks.** A paragraph split by a page break can have an empty paragraph after its first part, and its second part can repeat the first part's last line or picture. A table row split by a page break comes back with the same row index.
+- **Pages leaving the screen.** Word empties a page gradually as it scrolls away, so a page is kept only from a snapshot taken while it is on screen.
+- **Turned pictures.** The SVG frame of a turned picture is larger than the picture. The picture is rendered to its clip path.
+- **Very large pictures** arrive scaled down: a 4000-pixel photo came as 1600 pixels. Charts, SmartArt and shapes arrive as Word's own renders, at about half the resolution of the expected pictures.
+
+**Unverified.** Real documents with sections, columns, content controls, or more comments than the pane shows at once (it is scrolled, but only ten threads have been read). Only the mock documents have been read.
 ## Implementation status
 
 | Part | State |
@@ -612,6 +682,7 @@ The run was on a second machine, under a different Windows account than the one 
 | Video download (`video`) | Done; twelve recordings, two tracks each. Needs ffmpeg. |
 | Segmentation (`segments`) | Done; scored on ten mock recordings. Needs ffmpeg. |
 | Clips (`clip`) | Done, from a local file or from an address (only the range is downloaded). Needs ffmpeg. |
+| Word documents (`doc`) | Done; scored on fifteen mock documents. Old `.doc` files (read-only viewer) are not supported. |
 
 ## Open questions
 
