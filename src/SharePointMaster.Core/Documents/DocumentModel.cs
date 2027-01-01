@@ -29,6 +29,7 @@ public sealed record ListInfo(string Marker, double Indent)
 /// <param name="RuleAfter">A border under the paragraph, shown as a horizontal line.</param>
 /// <param name="Id">Word's paragraph id: a paragraph split by a page break has the same id on both pages.</param>
 /// <param name="Indent">The left indent in pixels, to tell a list item's second paragraph.</param>
+/// <param name="FontSize">The smallest font size of the paragraph's text, in points (0 when unknown).</param>
 public sealed record Paragraph(
     ParagraphKind Kind,
     IReadOnlyList<Inline> Inlines,
@@ -36,7 +37,8 @@ public sealed record Paragraph(
     ListInfo? List = null,
     bool RuleAfter = false,
     string? Id = null,
-    double Indent = 0) : Block
+    double Indent = 0,
+    double FontSize = 0) : Block
 {
     public bool IsEmpty => Inlines.All(i => i is TextRun { Text: var t } && string.IsNullOrWhiteSpace(t));
 }

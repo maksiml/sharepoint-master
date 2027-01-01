@@ -20,8 +20,14 @@ public static partial class DocumentReader
 
     private const int ViewportHeight = 2400;
 
-    /// <summary>How long Word gets to fill in the pages after each scroll step.</summary>
+    /// <summary>How long Word gets to fill in the pages after each scroll step before they are checked.</summary>
     private static readonly TimeSpan SettleTime = TimeSpan.FromMilliseconds(600);
+
+    /// <summary>Between checks of whether the pages on screen are filled in.</summary>
+    private static readonly TimeSpan FillPoll = TimeSpan.FromMilliseconds(300);
+
+    /// <summary>The longest wait for the pages on screen to be filled in after a scroll step.</summary>
+    private static readonly TimeSpan MaxFillWait = TimeSpan.FromSeconds(5);
 
     private static readonly TimeSpan FrameWait = TimeSpan.FromSeconds(60);
 
@@ -78,7 +84,8 @@ public static partial class DocumentReader
     internal static string? Title(string? tab)
     {
         if (string.IsNullOrWhiteSpace(tab)) return null;
-        var name = Regex.Replace(tab.Trim(), @"\s+[-ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ|]\s+(Microsoft\s+)?Word(\s+Online|\s+for the web)?$", "", RegexOptions.IgnoreCase);
+        // The separator is a hyphen, an en dash, an em dash or a bar.
+        var name = Regex.Replace(tab.Trim(), "\\s+[-\u2013\u2014|]\\s+(Microsoft\\s+)?Word(\\s+Online|\\s+for the web)?$", "", RegexOptions.IgnoreCase);
         name = Regex.Replace(name, @"\.(docx|docm|doc|dotx|odt|rtf)$", "", RegexOptions.IgnoreCase).Trim();
         return name.Length == 0 ? null : name;
     }
@@ -124,17 +131,20 @@ public static partial class DocumentReader
 
     internal sealed record StatusInfo(int? Pages, int? Words, string? Mode);
 
+    private sealed record PageCopy(string Html, PageFill Fill);
+
     private static async Task<(List<PageHtml> Pages, List<RenderedImage> Rendered, StatusInfo Status)> ReadPagesAsync(
         IFrame frame, DateTime deadline, Action<string> log, CancellationToken ct)
     {
-        var seen = new Dictionary<int, string>();
+        var seen = new Dictionary<int, PageCopy>();
         var rendered = new Dictionary<(int, int), string>();
         await frame.EvaluateAsync("() => { const v = document.querySelector('#WACViewPanel'); if (v) v.scrollTop = 0; }");
-        await Task.Delay(SettleTime, ct);
+        await WaitForFillAsync(frame, ct);
 
         double lastTop = -1;
         var still = 0;
         var step = 0;
+        var revisited = false;
         JsonElement status = default;
         while (true)
         {
@@ -152,23 +162,28 @@ public static partial class DocumentReader
             var top = await frame.EvaluateAsync<double>(DocumentScripts.Scroll, 0.9);
             still = Math.Abs(top - lastTop) < 1 ? still + 1 : 0;
             lastTop = top;
-            await Task.Delay(SettleTime, ct);
+            await WaitForFillAsync(frame, ct);
 
-            // At the end, Word may still be laying out pages (the count grows), or have skipped some.
+            // At the end, Word may still be laying out pages (the count grows), or have skipped some,
+            // or left some only partly filled.
             if (still >= 3)
             {
                 await CollectAsync(frame, seen, rendered);
                 status = await frame.EvaluateAsync<JsonElement>(DocumentScripts.Status);
                 total = Int(status, "pages");
-                var missing = Enumerable.Range(1, Math.Max(total ?? 0, seen.Count == 0 ? 0 : seen.Keys.Max())).Where(n => !seen.ContainsKey(n)).ToList();
-                if (missing.Count == 0) break;
+                var last = Math.Max(total ?? 0, seen.Count == 0 ? 0 : seen.Keys.Max());
+                var missing = Enumerable.Range(1, last).Where(n => !seen.ContainsKey(n)).ToList();
+                var thin = revisited ? [] : seen.Where(p => Thin(p.Value.Fill)).Select(p => p.Key).ToList();
+                if (missing.Count == 0 && thin.Count == 0) break;
 
-                log($"doc: going back for {missing.Count} pages");
-                foreach (var number in missing)
+                if (missing.Count > 0) log($"doc: going back for {missing.Count} pages");
+                if (thin.Count > 0) log($"doc: going back to {thin.Count} pages that were not filled in");
+                revisited = true;
+                foreach (var number in missing.Concat(thin).Order())
                 {
                     if (DateTime.UtcNow > deadline) break;
                     await frame.EvaluateAsync<bool>(DocumentScripts.ScrollToPage, $"Page {number}");
-                    await Task.Delay(SettleTime, ct);
+                    await WaitForFillAsync(frame, ct);
                     await CollectAsync(frame, seen, rendered);
                 }
 
@@ -177,19 +192,64 @@ public static partial class DocumentReader
             }
         }
 
-        var pages = seen.OrderBy(p => p.Key).Select(p => new PageHtml(p.Key, p.Value)).ToList();
+        var pages = seen.OrderBy(p => p.Key).Select(p => new PageHtml(p.Key, p.Value.Html)).ToList();
         var images = rendered.Select(r => new RenderedImage(r.Key.Item1, r.Key.Item2, r.Value)).ToList();
         return (pages, images, new StatusInfo(Int(status, "pages"), Int(status, "words"), Str(status, "mode")));
     }
 
-    private static async Task CollectAsync(IFrame frame, Dictionary<int, string> seen, Dictionary<(int, int), string> rendered)
+    /// <summary>
+    /// A page that looks laid out but not filled in: paragraph shells without text, or most
+    /// paragraphs empty. (A page of deliberate blank lines is read twice, which costs only time.)
+    /// </summary>
+    internal static bool Thin(PageFill fill) =>
+        fill.Shells > 0 || (fill.Paragraphs >= 6 && fill.Filled * 2 < fill.Paragraphs);
+
+    /// <summary>
+    /// Waits until Word has filled in the pages on screen: no paragraph shells left and the text
+    /// unchanged between two readings, for at most five seconds.
+    /// </summary>
+    private static async Task WaitForFillAsync(IFrame frame, CancellationToken ct)
+    {
+        await Task.Delay(SettleTime, ct);
+        var until = DateTime.UtcNow + MaxFillWait;
+        var previous = await VisibleFillAsync(frame);
+        while (DateTime.UtcNow < until)
+        {
+            await Task.Delay(FillPoll, ct);
+            var now = await VisibleFillAsync(frame);
+            if (now.Shells == 0 && now.Chars == previous.Chars) return;
+            previous = now;
+        }
+    }
+
+    private static async Task<(int Chars, int Shells)> VisibleFillAsync(IFrame frame)
+    {
+        try
+        {
+            var fill = await frame.EvaluateAsync<JsonElement>(DocumentScripts.VisibleFill);
+            return (Int(fill, "chars") ?? 0, Int(fill, "shells") ?? 0);
+        }
+        catch (PlaywrightException)
+        {
+            return (0, 0);
+        }
+    }
+
+    /// <summary>
+    /// Adds the pages on screen, keeping for each page its fullest copy: Word fills pages in after
+    /// laying them out, and empties them again as they scroll away.
+    /// </summary>
+    private static async Task CollectAsync(IFrame frame, Dictionary<int, PageCopy> seen, Dictionary<(int, int), string> rendered)
     {
         var result = await frame.EvaluateAsync<JsonElement>(DocumentScripts.Pages);
         foreach (var page in result.GetProperty("pages").EnumerateArray())
         {
             if (PageLabel().Match(page.GetProperty("label").GetString() ?? "") is { Success: true } m)
             {
-                seen[int.Parse(m.Groups[1].Value)] = page.GetProperty("html").GetString()!;
+                var number = int.Parse(m.Groups[1].Value);
+                var html = page.GetProperty("html").GetString()!;
+                var fill = WordHtmlParser.Fill(html);
+                if (!seen.TryGetValue(number, out var old) || Better(fill, old.Fill)) seen[number] = new PageCopy(html, fill);
             }
         }
 
@@ -202,6 +262,12 @@ public static partial class DocumentReader
         }
     }
 
+    /// <summary>
+    /// Whether a new copy of a page replaces the one kept: more text, or as much text with no more
+    /// shells (a later copy also carries marks Word adds late, such as comment highlights).
+    /// </summary>
+    internal static bool Better(PageFill now, PageFill kept) =>
+        now.Characters > kept.Characters || (now.Characters == kept.Characters && now.Shells <= kept.Shells);
     /// <summary>
     /// Reads every footnote (or endnote): opens the note panel from the first mark, then steps
     /// through the notes with the panel's Next button.

@@ -62,6 +62,57 @@ public static partial class WordHtmlParser
         return new DocumentModel(JoinTables(blocks));
     }
 
+    /// <summary>
+    /// How completely Word has filled in a page: its paragraphs (headers and footers left out),
+    /// those with text, the shells Word has laid out but not yet filled (no runs, no paragraph
+    /// mark), and the characters and words of text.
+    /// </summary>
+    public static PageFill Fill(string pageHtml)
+    {
+        var document = Html.ParseDocument("<html><body>" + pageHtml + "</body></html>");
+        var content = document.QuerySelector(".PageContent") ?? document.Body!;
+        int paragraphs = 0, filled = 0, shells = 0, characters = 0, words = 0, furniture = 0;
+        foreach (var p in content.QuerySelectorAll("p.ParagraphTextContent, p.Paragraph"))
+        {
+            if (InFurniture(p))
+            {
+                furniture += p.TextContent.Count(c => !char.IsWhiteSpace(c) && c != '\u00A0');
+                continue;
+            }
+
+            paragraphs++;
+            var text = string.Concat(p.QuerySelectorAll(".TextRun").Where(r => r.ParentElement?.Closest(".TextRun") is null)
+                .Select(r => r.TextContent)).Replace('\u00A0', ' ');
+            var visible = text.Count(c => !char.IsWhiteSpace(c));
+            if (visible > 0)
+            {
+                filled++;
+                characters += visible;
+                words += text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+            }
+            else if (p.QuerySelector(".WACImageContainer, .MathEquationContainer") is not null)
+            {
+                filled++;
+            }
+            else if (p.QuerySelector(".TextRun, .EOP") is null)
+            {
+                shells++;
+            }
+        }
+
+        return new PageFill(paragraphs, filled, shells, characters, words, furniture);
+    }
+
+    private static bool InFurniture(IElement e)
+    {
+        for (var parent = e.ParentElement; parent is not null; parent = parent.ParentElement)
+        {
+            if (HasAny(parent, Furniture)) return true;
+        }
+
+        return false;
+    }
+
     /// <summary>Parses the HTML of one note as the note panel shows it, without its own mark.</summary>
     public static IReadOnlyList<Block> ParseNote(string html)
     {
@@ -82,15 +133,28 @@ public static partial class WordHtmlParser
         var start = blocks.Count;
         for (var i = 0; i < page.Count; i++)
         {
-            if (i < 3 && page[i] is Paragraph { Id: { } id } next)
+            // A table that ends one page and a table that starts the next are one table: Word keeps a
+            // paragraph between two tables, and it would be on one of the pages.
+            if (i == 0 && page[0] is Table nextPart && start > 0 && blocks[start - 1] is Table firstPart)
+            {
+                blocks[start - 1] = Merge(firstPart, nextPart);
+                continue;
+            }
+
+            if (page[i] is Paragraph { Id: { } id } next)
             {
                 var at = -1;
-                for (var j = start - 1; j >= Math.Max(0, start - 3); j--)
+                for (var j = start - 1; j >= 0; j--)
                 {
                     if (blocks[j] is Paragraph { Id: { } previousId } && previousId == id) { at = j; break; }
                 }
 
-                if (at >= 0)
+                // The copies of two pages can come from slightly different layouts, so the top of a
+                // page can repeat paragraphs already read at the end of the one before: each
+                // paragraph has its own id, and one whose text was already read is left out.
+                if (at >= 0 && Contains(PlainText(((Paragraph)blocks[at]).Inlines), PlainText(next.Inlines))) continue;
+
+                if (at >= 0 && at >= start - 3 && i < 3)
                 {
                     var previous = (Paragraph)blocks[at];
                     blocks[at] = previous with { Inlines = [.. previous.Inlines, .. DropRepeat(previous.Inlines, next.Inlines)] };
@@ -100,6 +164,21 @@ public static partial class WordHtmlParser
 
             blocks.Add(page[i]);
         }
+    }
+
+    private static string PlainText(IReadOnlyList<Inline> inlines) => string.Concat(inlines.Select(i => i switch
+    {
+        TextRun run => run.Text,
+        Link link => PlainText(link.Inlines),
+        _ => "",
+    }));
+
+    /// <summary>Whether a paragraph's text (spaces aside) is already in another's.</summary>
+    private static bool Contains(string earlier, string later)
+    {
+        static string Squeeze(string s) => string.Concat(s.Where(c => !char.IsWhiteSpace(c)));
+        var part = Squeeze(later);
+        return part.Length > 0 && Squeeze(earlier).Contains(part, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -154,24 +233,7 @@ public static partial class WordHtmlParser
         {
             if (block is Table next && result.Count > 0 && result[^1] is Table previous && Continues(next))
             {
-                var rows = previous.Rows.ToList();
-                foreach (var row in next.Rows.Where(r => !r.Repeated))
-                {
-                    // A row a page break split in two: both parts carry the same row index.
-                    if (row.Index is { } index && rows.Count > 0 && rows[^1].Index == index && rows[^1].Cells.Count == row.Cells.Count)
-                    {
-                        var top = rows[^1];
-                        rows[^1] = top with
-                        {
-                            Cells = top.Cells.Zip(row.Cells, (a, b) => a with { Blocks = JoinBlocks(a.Blocks, b.Blocks) }).ToList(),
-                        };
-                        continue;
-                    }
-
-                    rows.Add(row);
-                }
-
-                result[^1] = new Table(rows);
+                result[^1] = Merge(previous, next);
                 continue;
             }
 
@@ -188,7 +250,38 @@ public static partial class WordHtmlParser
         }
     }
 
-    /// <summary>The blocks of a table cell split by a page break, the split paragraph joined.</summary>
+    /// <summary>
+    /// The rows of a table and of its part on the next page. Word's repeated header row is dropped;
+    /// a row a page break split in two (both parts carry the same row index) is joined cell by cell.
+    /// </summary>
+    private static Table Merge(Table previous, Table next)
+    {
+        var rows = previous.Rows.ToList();
+        foreach (var row in next.Rows.Where(r => !r.Repeated))
+        {
+            // A row already read (the copies of two pages can overlap).
+            if (row.Index is { } seen && rows.Count > 0 && rows[^1].Index is { } last && seen < last) continue;
+
+            if (row.Index is { } index && rows.Count > 0 && rows[^1].Index == index && rows[^1].Cells.Count == row.Cells.Count)
+            {
+                var top = rows[^1];
+                rows[^1] = top with
+                {
+                    Cells = top.Cells.Zip(row.Cells, (a, b) => a with { Blocks = JoinBlocks(a.Blocks, b.Blocks) }).ToList(),
+                };
+                continue;
+            }
+
+            rows.Add(row);
+        }
+
+        return new Table(rows);
+    }
+
+    /// <summary>
+    /// The blocks of a table cell split by a page break: a split paragraph, and a split table
+    /// nested in the cell, are joined.
+    /// </summary>
     private static IReadOnlyList<Block> JoinBlocks(IReadOnlyList<Block> first, IReadOnlyList<Block> second)
     {
         var blocks = first.ToList();
@@ -332,7 +425,49 @@ public static partial class WordHtmlParser
         }
 
         var rule = p.ParentElement?.QuerySelector(":scope > .WACParagraphBorderContainer") is not null;
-        return new Paragraph(kind, inlines, level, list, rule, p.GetAttribute("paraid"), indent);
+        return new Paragraph(kind, inlines, level, list, rule, p.GetAttribute("paraid"), indent, FontSize(p));
+    }
+
+    /// <summary>The smallest font size, in points, of the runs with text (0 when none is given).</summary>
+    private static double FontSize(IElement p)
+    {
+        var sizes = p.QuerySelectorAll(".TextRun")
+            .Where(r => r.ParentElement?.Closest(".TextRun") is null && r.TextContent.Trim().Trim('\u00A0').Length > 0)
+            .Select(r => Points(Css(r.GetAttribute("style")).GetValueOrDefault("font-size")))
+            .Where(s => s is > 0).Select(s => s!.Value).ToList();
+        return sizes.Count == 0 ? 0 : sizes.Min();
+    }
+
+    private static double? Points(string? size)
+    {
+        if (size is null) return null;
+        size = size.Trim();
+        if (size.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
+            && double.TryParse(size[..^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var pt)) return pt;
+        if (size.EndsWith("px", StringComparison.OrdinalIgnoreCase)
+            && double.TryParse(size[..^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var px)) return px * 0.75;
+        return null;
+    }
+
+    /// <summary>
+    /// The address a link leads to. A mail-security redirect (Microsoft Defender Safe Links) is
+    /// unwrapped to the address it protects.
+    /// </summary>
+    internal static string LinkTarget(string href)
+    {
+        if (!Uri.TryCreate(href, UriKind.Absolute, out var uri)
+            || !uri.Host.EndsWith(".safelinks.protection.outlook.com", StringComparison.OrdinalIgnoreCase)) return href;
+        foreach (var pair in uri.Query.TrimStart('?').Split('&'))
+        {
+            var eq = pair.IndexOf('=');
+            if (eq > 0 && pair[..eq].Equals("url", StringComparison.OrdinalIgnoreCase))
+            {
+                var target = Uri.UnescapeDataString(pair[(eq + 1)..].Replace('+', ' '));
+                if (Uri.TryCreate(target, UriKind.Absolute, out _)) return target;
+            }
+        }
+
+        return href;
     }
 
     /// <summary>The note panel starts each note with its own mark, in superscript.</summary>
@@ -408,7 +543,7 @@ public static partial class WordHtmlParser
         {
             var inner = new List<Inline>();
             ReadInlines(e, inner, state, style, open, toc);
-            var href = e.GetAttribute("href") ?? "";
+            var href = LinkTarget(e.GetAttribute("href") ?? "");
             inlines.Add(new Link(href, inner.Select(i => i is TextRun r ? r with { Style = r.Style & ~TextStyle.Underline } : i).ToList()));
             return;
         }

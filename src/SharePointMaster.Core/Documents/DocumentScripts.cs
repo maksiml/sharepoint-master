@@ -28,6 +28,28 @@ internal static class DocumentScripts
           v.scrollTop = Math.min(v.scrollTop + v.clientHeight * fraction, v.scrollHeight); return v.scrollTop; }
         """;
 
+    /// <summary>
+    /// How far Word has filled in the pages on screen: characters of text, and paragraph shells it
+    /// has laid out but not filled yet (no runs, no paragraph mark). Cheap enough to poll.
+    /// </summary>
+    public const string VisibleFill = """
+        () => {
+          const view = document.querySelector('#WACViewPanel')?.getBoundingClientRect();
+          let chars = 0, shells = 0, pages = 0;
+          for (const page of document.querySelectorAll('#PagesContainer .Page')) {
+            const box = page.getBoundingClientRect();
+            if (view && (box.bottom <= view.top || box.top >= view.bottom)) continue;
+            pages++;
+            for (const p of page.querySelectorAll('.PageContent p.ParagraphTextContent, .PageContent p.Paragraph')) {
+              if (p.closest('.Header, .Footer, .HeaderContent, .FooterContent')) continue;
+              if (!p.querySelector('.TextRun, .EOP, .WACImageContainer')) { shells++; continue; }
+              chars += (p.textContent || '').replace(/\s+/g, '').length;
+            }
+          }
+          return { pages, chars, shells };
+        }
+        """;
+
     public const string ScrollToPage = """
         (label) => { const p = [...document.querySelectorAll('#PagesContainer .Page')].find(e => e.getAttribute('aria-label') === label);
           if (!p) return false; p.scrollIntoView({ block: 'start' }); return true; }

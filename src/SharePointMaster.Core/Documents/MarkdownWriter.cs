@@ -6,7 +6,8 @@ using AngleSharp.Html.Parser;
 
 namespace SharePointMaster.Core.Documents;
 
-public sealed record MarkdownOptions(bool Images = true, bool Comments = true, string ImageFolder = "images");
+/// <param name="InferHeadings">Make headings of short paragraphs in large text that use no heading style.</param>
+public sealed record MarkdownOptions(bool Images = true, bool Comments = true, string ImageFolder = "images", bool InferHeadings = false);
 
 /// <summary>An image to save next to the Markdown, under its relative path.</summary>
 public sealed record ImageFile(string RelativePath, byte[] Data);
@@ -64,7 +65,8 @@ public static partial class MarkdownWriter
         public MarkdownResult Run(DocumentModel model)
         {
             var chunks = new List<string>();
-            WriteBlocks(model.Blocks, chunks);
+            var blocks = Layout.Flatten(model.Blocks);
+            WriteBlocks(options.InferHeadings ? InferHeadings(blocks) : blocks, chunks);
             var body = string.Join("\n\n", chunks.Where(c => c.Length > 0));
 
             var tail = new List<string>();
@@ -80,6 +82,38 @@ public static partial class MarkdownWriter
                 capture.Footnotes.Count, capture.Endnotes.Count, options.Comments ? capture.Comments.Count : 0,
                 options.Comments ? capture.Comments.Count(c => c.Resolved) : 0, _commentMarkers, _commentStarts);
             return new MarkdownResult(text, _images, stats);
+        }
+
+        // ---- headings shown by size ---------------------------------------------------------
+
+        /// <summary>
+        /// Many documents make titles with large text in the Normal style instead of a heading style.
+        /// A short paragraph on its own, in text clearly larger than the body text (at least 16 pt, or
+        /// 14 pt and bold), becomes a heading; larger sizes get higher levels.
+        /// </summary>
+        private static IReadOnlyList<Block> InferHeadings(IReadOnlyList<Block> blocks)
+        {
+            var normal = blocks.OfType<Paragraph>().Where(p => p.Kind == ParagraphKind.Normal && p.FontSize > 0 && !p.IsEmpty).ToList();
+            if (normal.Count == 0) return blocks;
+            var body = normal.GroupBy(p => Math.Round(p.FontSize))
+                .OrderByDescending(g => g.Sum(p => Plain(p.Inlines).Length)).First().Key;
+
+            bool Candidate(Paragraph p)
+            {
+                if (p.Kind != ParagraphKind.Normal || p.List is not null || p.IsEmpty || p.FontSize < body + 2) return false;
+                if (p.Inlines.Any(i => i is LineBreak or Picture or NoteRef)) return false;
+                var text = Plain(p.Inlines).Trim();
+                if (text.Length is 0 or > 120) return false;
+                var bold = p.Inlines.OfType<TextRun>().Where(r => r.Text.Trim().Length > 0).All(r => r.Style.HasFlag(TextStyle.Bold));
+                return p.FontSize >= 16 || (p.FontSize >= 14 && bold);
+            }
+
+            var sizes = blocks.OfType<Paragraph>().Where(Candidate).Select(p => Math.Round(p.FontSize)).Distinct().OrderDescending().ToList();
+            if (sizes.Count == 0) return blocks;
+            var top = blocks.OfType<Paragraph>().Any(p => p.Kind == ParagraphKind.Title || p is { Kind: ParagraphKind.Heading, Level: 1 }) ? 2 : 1;
+            return blocks.Select(b => b is Paragraph p && Candidate(p)
+                ? p with { Kind = ParagraphKind.Heading, Level = Math.Min(6, top + sizes.IndexOf(Math.Round(p.FontSize))) }
+                : b).ToList();
         }
 
         // ---- blocks -----------------------------------------------------------------------
@@ -156,7 +190,9 @@ public static partial class MarkdownWriter
                         break;
 
                     case Table table:
-                        chunks.Add(WriteTable(table));
+                        var written = WriteTable(table);
+                        if (written.Length == 0) break;
+                        chunks.Add(written);
                         _tables++;
                         break;
 
@@ -284,13 +320,21 @@ public static partial class MarkdownWriter
                 grid.Add(row);
             }
 
-            return grid;
+            // Word's column spans can add up to more columns than the table shows: a column empty
+            // in every row is dropped.
+            var width = grid.Count == 0 ? 0 : grid.Max(r => r.Count);
+            var keep = Enumerable.Range(0, width).Where(c => grid.Any(r => c < r.Count && r[c].Trim().Length > 0)).ToList();
+            if (keep.Count == 0) return [];
+            return grid.Select(r => keep.Select(c => c < r.Count ? r[c] : "").ToList()).ToList();
         }
 
         private string CellText(IReadOnlyList<Block> blocks)
         {
             var parts = new List<string>();
-            int? number = null;
+            // A list in a cell keeps Word's markers ("1)", "a.") and shows its levels by indenting:
+            // Markdown lists cannot be used inside a table cell.
+            var indents = blocks.OfType<Paragraph>().Where(p => p.List is not null).Select(p => Math.Round(p.List!.Indent / 4))
+                .Distinct().Order().ToList();
             foreach (var block in blocks)
             {
                 switch (block)
@@ -298,13 +342,13 @@ public static partial class MarkdownWriter
                     case Paragraph { IsEmpty: true }:
                         break;
                     case Paragraph { List: { } list } item:
-                        number = ListMarkers.Number(list.Marker, number);
                         _listItems++;
-                        parts.Add((number is { } n ? n.ToString(CultureInfo.InvariantCulture) + ". " : "- ")
+                        var depth = indents.IndexOf(Math.Round(list.Indent / 4));
+                        var marker = ListMarkers.Number(list.Marker) is null ? "-" : Escape(list.Marker, true);
+                        parts.Add(string.Concat(Enumerable.Repeat("&nbsp;&nbsp;&nbsp;&nbsp;", Math.Max(0, depth))) + marker + " "
                                   + Inlines(item.Inlines, TextStyle.None, table: true).Trim());
                         break;
                     case Paragraph paragraph:
-                        number = null;
                         if (paragraph.Kind != ParagraphKind.Code) _paragraphs++;
                         parts.Add(paragraph.Kind == ParagraphKind.Code
                             ? "`" + Plain(paragraph.Inlines).Replace("|", "\\|") + "`"
@@ -312,9 +356,13 @@ public static partial class MarkdownWriter
                                 ? TextStyle.Bold | TextStyle.Italic : TextStyle.None, table: true).Trim());
                         break;
                     case Table nested:
+                        // A small table in a cell: one line per row, its cells separated by " / ".
+                        // Empty cells and rows are left out, and an empty table writes nothing.
+                        var rows = Grid(nested, cell => CellText(cell.Blocks).Replace("<br>", " ").Trim())
+                            .Select(r => string.Join(" / ", r.Where(c => c.Length > 0))).Where(r => r.Length > 0).ToList();
+                        if (rows.Count == 0) break;
                         _tables++;
-                        var rows = Grid(nested, cell => CellText(cell.Blocks).Replace("<br>", " "));
-                        parts.Add(string.Join("<br>", rows.Select(r => string.Join(" / ", r))));
+                        parts.Add(string.Join("<br>", rows));
                         break;
                 }
             }
@@ -328,7 +376,7 @@ public static partial class MarkdownWriter
         private string Inlines(IReadOnlyList<Inline> inlines, TextStyle drop, bool table = false)
         {
             var sb = new StringBuilder();
-            foreach (var inline in inlines)
+            foreach (var inline in Tidy(inlines))
             {
                 switch (inline)
                 {
@@ -361,6 +409,66 @@ public static partial class MarkdownWriter
             }
 
             return sb.ToString();
+        }
+
+        private const TextStyle EmphasisStyles = TextStyle.Bold | TextStyle.Italic | TextStyle.Underline | TextStyle.Strike;
+
+        /// <summary>
+        /// Word splits runs at spell-check and revision boundaries, so formatting can stop in the middle
+        /// of a word or at the space between two bold words. A space between two runs of the same
+        /// formatting takes that formatting, and emphasis that stops inside a word is widened to the
+        /// whole word: "**Go** **here**" becomes "**Go here**", "**strateg**y" becomes "**strategy**".
+        /// </summary>
+        internal static List<Inline> Tidy(IReadOnlyList<Inline> inlines)
+        {
+            var list = inlines.ToList();
+            for (var i = 1; i + 1 < list.Count; i++)
+            {
+                if (list[i] is TextRun { Text: var space } gap && space.Length > 0 && space.Trim().Length == 0
+                    && list[i - 1] is TextRun before && list[i + 1] is TextRun after
+                    && before.Style == after.Style && (before.Style & EmphasisStyles) != 0 && gap.Style == (before.Style & ~EmphasisStyles))
+                {
+                    list[i] = gap with { Style = before.Style };
+                }
+            }
+
+            list = Merge(list);
+            for (var i = 0; i < list.Count; i++)
+            {
+                if (list[i] is not TextRun run || (run.Style & EmphasisStyles) == 0 || run.Text.Trim().Length == 0) continue;
+                var plain = run.Style & ~EmphasisStyles;
+                if (i + 1 < list.Count && list[i + 1] is TextRun next && next.Style == plain
+                    && run.Text.Length > 0 && char.IsLetterOrDigit(run.Text[^1]) && next.Text.Length > 0 && char.IsLetterOrDigit(next.Text[0]))
+                {
+                    var n = next.Text.TakeWhile(char.IsLetterOrDigit).Count();
+                    list[i] = run = run with { Text = run.Text + next.Text[..n] };
+                    list[i + 1] = next with { Text = next.Text[n..] };
+                }
+
+                if (i > 0 && list[i - 1] is TextRun previous && previous.Style == plain
+                    && run.Text.Length > 0 && char.IsLetterOrDigit(run.Text[0]) && previous.Text.Length > 0 && char.IsLetterOrDigit(previous.Text[^1]))
+                {
+                    var n = previous.Text.Reverse().TakeWhile(char.IsLetterOrDigit).Count();
+                    list[i] = run with { Text = previous.Text[^n..] + run.Text };
+                    list[i - 1] = previous with { Text = previous.Text[..^n] };
+                }
+            }
+
+            return Merge(list.Where(i => i is not TextRun { Text.Length: 0 }).ToList());
+
+            static List<Inline> Merge(List<Inline> items)
+            {
+                var merged = new List<Inline>();
+                foreach (var item in items)
+                {
+                    if (item is TextRun run && merged.Count > 0 && merged[^1] is TextRun last && last.Style == run.Style)
+                        merged[^1] = last with { Text = last.Text + run.Text };
+                    else
+                        merged.Add(item);
+                }
+
+                return merged;
+            }
         }
 
         private static string NoteLabel(NoteRef note) =>

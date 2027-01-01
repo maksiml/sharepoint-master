@@ -47,7 +47,9 @@ The address is the one in the browser when the recording plays (`…/_layouts/15
 
 `spm clip` given an address plays and captures only the requested part, so its time depends on the length of the part, not of the recording: five minutes out of an hour takes under a minute. By default the clip is re-encoded so it starts and ends exactly where asked; `--copy` is faster but starts at the keyframe before `--from`.
 
-`spm doc` opens the document in Word for the web, scrolls through every page and reads what Word shows, so it works with view-only access, when download and print are blocked. It writes `<name>/<name>.md` and the pictures in `<name>/images/`, linked with ordinary relative links, so the folder opens as it is in Obsidian, VS Code or GitHub. Headings, lists, tables, links, text formatting, footnotes and endnotes are kept; equations become linear text (`a^2+b^2=c^2`). Comments, open and resolved, become footnotes (`[^c1]`) listed under "Comments" at the end. Pending tracked changes are shown accepted: the result is the final text. A cropped or turned picture is saved as it appears on the page. Old `.doc` files, which open in Word's read-only viewer, are not supported. A long document takes a while: a 300-page document is read in about two minutes.
+`spm doc` opens the document in Word for the web, scrolls through every page and reads what Word shows, so it works with view-only access, when download and print are blocked. It writes `<name>/<name>.md` and the pictures in `<name>/images/`, linked with ordinary relative links, so the folder opens as it is in Obsidian, VS Code or GitHub. Headings, lists, tables, links, text formatting, footnotes and endnotes are kept; equations become linear text (`a^2+b^2=c^2`). Comments, open and resolved, become footnotes (`[^c1]`) listed under "Comments" at the end. Pending tracked changes are shown accepted: the result is the final text. A cropped or turned picture is saved as it appears on the page. Forms built from tables inside tables are written as their contents: the text, lists and inner tables in order, with label and value rows as small tables. `--infer-headings` turns titles made of large text, rather than a heading style, into headings. Old `.doc` files, which open in Word's read-only viewer, are not supported. A long document takes a while: a 300-page document is read in about two minutes.
+
+`spm doc` checks that it read the whole document: it compares the words it read with Word's own count. If text is missing, it still writes the Markdown but says so, lists the pages, and exits with `incomplete` (9); the JSON result has `complete`, `expectedWords`, `capturedWords`, `incompletePages` and `warnings`.
 
 ## For agents
 
@@ -67,6 +69,7 @@ The address is the one in the browser when the recording plays (`…/_layouts/15
 | 6 | `timeout` | The page or the transcript did not load in time. |
 | 7 | `busy` | Another `spm` process holds the stored browser profile. |
 | 8 | `dependency_missing` | A needed external tool is absent. `video`, `segments` and `clip` need ffmpeg. |
+| 9 | `incomplete` | `doc` wrote the Markdown, but not all of the document could be read. Retrying can help. |
 
 ## Data on the machine
 

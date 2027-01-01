@@ -12,6 +12,9 @@ public enum ExitCode
     Timeout = 6,
     Busy = 7,
     DependencyMissing = 8,
+
+    /// <summary>The output was written, but the document was not read completely.</summary>
+    Incomplete = 9,
 }
 
 public static class ExitCodeExtensions
@@ -27,6 +30,7 @@ public static class ExitCodeExtensions
         ExitCode.Timeout => "timeout",
         ExitCode.Busy => "busy",
         ExitCode.DependencyMissing => "dependency_missing",
+        ExitCode.Incomplete => "incomplete",
         _ => "error",
     };
 }

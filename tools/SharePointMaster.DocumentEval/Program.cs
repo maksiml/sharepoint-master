@@ -13,11 +13,85 @@ using SharePointMaster.Core.Documents;
 //   DocumentEval diff <capture> <expected.md>
 //       Converts one capture and prints every line that differs.
 //
+//   DocumentEval cover <capture> <paragraphs.txt> [--infer-headings]
+//       Converts one capture and lists the paragraphs of a text list (one per line) that do not appear
+//       in the Markdown once its formatting is removed; also counts the links.
+//
+//   DocumentEval stats <capture>
+//       How completely each page was filled in when captured, and the words read against Word's
+//       count. Prints counts only, no document text, so it can be run on confidential documents.
+//
 // The mock documents and captures hold document content: keep them out of the repository.
+
+if (args.Length == 2 && args[0] == "tables")
+{
+    // The shape of the tables after parsing: rows with their index, cells and what each cell holds.
+    var capture = Load(args[1]);
+    void Show(IReadOnlyList<Block> blocks, int depth)
+    {
+        foreach (var block in blocks)
+        {
+            if (block is not Table table) continue;
+            Console.WriteLine($"{new string(' ', depth * 2)}table: {table.Rows.Count} rows");
+            foreach (var row in table.Rows)
+            {
+                var cells = row.Cells.Select(c => $"{c.Blocks.OfType<Paragraph>().Count(p => !p.IsEmpty)}p{(c.Blocks.OfType<Table>().Any() ? "+t" : "")}");
+                Console.WriteLine($"{new string(' ', depth * 2 + 2)}row {row.Index?.ToString() ?? "?"}: {string.Join(" | ", cells)}");
+                foreach (var cell in row.Cells) Show(cell.Blocks, depth + 2);
+            }
+        }
+    }
+
+    Show(WordHtmlParser.Parse(capture).Blocks, 0);
+    return 0;
+}
+
+if (args.Length == 2 && args[0] == "stats")
+{
+    var capture = Load(args[1]);
+    Console.WriteLine($"{"page",4} {"paragraphs",10} {"filled",6} {"shells",6} {"chars",7} {"words",6}");
+    var sum = new PageFill(0, 0, 0, 0, 0);
+    for (var i = 0; i < capture.Pages.Count; i++)
+    {
+        var fill = WordHtmlParser.Fill(capture.Pages[i]);
+        Console.WriteLine($"{i + 1,4} {fill.Paragraphs,10} {fill.Filled,6} {fill.Shells,6} {fill.Characters,7} {fill.Words,6}");
+        sum = new PageFill(sum.Paragraphs + fill.Paragraphs, sum.Filled + fill.Filled, sum.Shells + fill.Shells,
+            sum.Characters + fill.Characters, sum.Words + fill.Words);
+    }
+
+    var stats = MarkdownWriter.Write(WordHtmlParser.Parse(capture), capture).Stats;
+    Console.WriteLine($"{"all",4} {sum.Paragraphs,10} {sum.Filled,6} {sum.Shells,6} {sum.Characters,7} {sum.Words,6}");
+    Console.WriteLine($"Word counts {capture.WordCount?.ToString() ?? "?"} words on {capture.PageCount?.ToString() ?? "?"} pages; "
+                      + $"captured {capture.Pages.Count} pages, {sum.Words} words in the pages, {stats.Links} links, {stats.Tables} tables");
+    return 0;
+}
+
+if (args.Length >= 3 && args[0] == "cover")
+{
+    var capture = Load(args[1]);
+    var result = MarkdownWriter.Write(WordHtmlParser.Parse(capture), capture, new MarkdownOptions(InferHeadings: args.Contains("--infer-headings")));
+    var text = Flat(result.Markdown);
+    var expected = File.ReadAllLines(args[2]).Where(l => l.Trim().Length > 0).ToList();
+    // In order: each paragraph must appear after the one before it (the text reuses sentences).
+    var missing = new List<string>();
+    var at = 0;
+    foreach (var p in expected)
+    {
+        var found = text.IndexOf(Flat(p).Trim(), at, StringComparison.Ordinal);
+        if (found < 0) missing.Add(p);
+        else at = found + Flat(p).Trim().Length;
+    }
+    foreach (var line in missing) Console.WriteLine("missing: " + line);
+    var completeness = DocumentCompleteness.Check(capture);
+    Console.WriteLine($"paragraphs {expected.Count - missing.Count}/{expected.Count} in order, markdown words {text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length}, links {result.Stats.Links}, tables {result.Stats.Tables}, "
+                      + $"headings {result.Stats.Headings}, words {completeness.CapturedWords} of {completeness.ExpectedWords?.ToString() ?? "?"}, "
+                      + $"complete {completeness.Complete}");
+    return 0;
+}
 
 if (args.Length < 3 || args[0] is not ("run" or "diff"))
 {
-    Console.Error.WriteLine("usage: DocumentEval run <captures> <mocks> [out] | diff <capture> <expected.md>");
+    Console.Error.WriteLine("usage: DocumentEval run <captures> <mocks> [out] | diff <capture> <expected.md> | cover <capture> <paragraphs.txt> | stats <capture>");
     return 2;
 }
 
@@ -102,6 +176,18 @@ static List<(string Feature, string Markdown)> Checks(string truthPath)
 }
 
 static string Normalize(string text) => text.Replace("\r\n", "\n");
+
+// Markdown as plain text: no emphasis, links as their text, escapes and breaks removed, spaces collapsed.
+static string Flat(string markdown)
+{
+    var s = System.Text.RegularExpressions.Regex.Replace(markdown, @"!?\[([^\]]*)\]\([^)]*\)", "$1");
+    s = System.Text.RegularExpressions.Regex.Replace(s, @"<(https?://[^>]+|mailto:[^>]+)>", "$1");
+    s = s.Replace("<br>", " ").Replace("&nbsp;", " ").Replace("<u>", "").Replace("</u>", "").Replace("<sup>", "").Replace("</sup>", "")
+        .Replace("<sub>", "").Replace("</sub>", "").Replace("**", "").Replace("~~", "").Replace("\\", "");
+    s = System.Text.RegularExpressions.Regex.Replace(s, @"(?<![\w*])\*(?=\S)|(?<=\S)\*(?![\w*])", "");
+    s = s.Replace('|', ' ').Replace('\u00A0', ' ');
+    return System.Text.RegularExpressions.Regex.Replace(s, @"\s+", " ");
+}
 
 static Score Compare(string actual, string expected)
 {

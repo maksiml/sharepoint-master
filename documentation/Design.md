@@ -91,7 +91,7 @@ spm video <url>      [--out <file-or-dir>] [--rate <speed>] [--timeout <seconds>
 spm segments <url|file> [--format json|vtt|md] [--out <file>] [--slides <dir>] [--transcript <file>]
                         [--video <file>] [--no-transcript] [--timeout <seconds>]
 spm clip <url|file>  --from <time> --to <time> --out <file> [--copy] [--timeout <seconds>]
-spm doc <url>        [--out <dir>] [--no-comments] [--no-images] [--save-capture <file>] [--timeout <seconds>]
+spm doc <url>        [--out <dir>] [--no-comments] [--no-images] [--infer-headings] [--save-capture <file>] [--timeout <seconds>]
 spm probe <url>      [--out <dir>] [--timeout <seconds>]
 ```
 
@@ -125,6 +125,7 @@ Global options: `--json` (machine-readable result and errors), `--verbose` (prog
 | 6    | `timeout`       | The page or the transcript did not load in time.                                                     |
 | 7    | `busy`          | Another `spm` process holds the stored browser profile. Cannot occur in silent sign-in mode.         |
 | 8    | `dependency_missing` | A needed external tool is absent. `video`, `segments` and `clip` need ffmpeg; see [Video download](#video-download). |
+| 9    | `incomplete`    | `doc` wrote the Markdown, but the document was not read completely: fewer words than Word counts, or pages Word had not filled in. Retrying can help. |
 
 An agent can act on these without parsing text: on 3 it asks its user to sign in, on 5 it moves on.
 
@@ -331,14 +332,20 @@ Ten mock recordings (Mocks 03–12) were made for this, each a genuine Teams rec
 ### How it works
 
 1. **Open.** The address (the file's address or a sharing link) opens Word for the web in an editor frame (`WacFrame_Word_0`, `wordeditorframe.aspx`) in Viewing mode, or Editing mode for an account that may edit. An old `.doc` opens instead in the read-only viewer (`wordviewerframe.aspx`), which shows pages as pictures with no text; that is reported as an error. No access gives `access_denied`, as for recordings.
-2. **Read the pages.** Word paints each paragraph on a canvas but keeps a hidden copy of the text in the page (`p.ParagraphTextContent`, or `p.Paragraph` for paragraphs with pictures and fields), made for screen readers. That copy carries the structure: `role="heading"` with `aria-level`, the paragraph style (`data-ccp-parastyle`: Title, Subtitle, heading N, Quote, caption, toc N, List Bullet …), list markers as text with the indent as padding, the formatting of each run (bold, italic, underline, strikethrough, superscript, subscript, the font), links as `<a href>`, tables as `<table>` with `colspan`, `rowspan` and `aria-rowindex`, pictures as SVG with the image embedded as data and the alt text in `<desc>`, equations as Office Math markup, note marks, comment highlights, and tracked insertions and deletions. Word fills in only the pages near the screen, so the reader scrolls the document in a tall window and keeps the HTML of each page while it is on screen (a page leaving the screen is emptied gradually, and a half-emptied copy must not replace the complete one). At the end it goes back for any page it missed, and checks the count against Word's status bar ("Page N of M").
+2. **Read the pages.** Word paints each paragraph on a canvas but keeps a hidden copy of the text in the page (`p.ParagraphTextContent`, or `p.Paragraph` for paragraphs with pictures and fields), made for screen readers. That copy carries the structure: `role="heading"` with `aria-level`, the paragraph style (`data-ccp-parastyle`: Title, Subtitle, heading N, Quote, caption, toc N, List Bullet …), list markers as text with the indent as padding, the formatting of each run (bold, italic, underline, strikethrough, superscript, subscript, the font), links as `<a href>`, tables as `<table>` with `colspan`, `rowspan` and `aria-rowindex`, pictures as SVG with the image embedded as data and the alt text in `<desc>`, equations as Office Math markup, note marks, comment highlights, and tracked insertions and deletions. Word fills in only the pages near the screen, and it lays a page out as empty paragraph shells (no runs, no paragraph mark) before it fills in the text, which on a heavy page can take seconds. So the reader scrolls the document in a tall window, and after each step waits until the pages on screen have no shells left and their text has stopped changing (at most five seconds). It keeps, for each page, the copy with the most text: a page leaving the screen is emptied gradually, and a half-emptied copy must not replace the complete one. At the end it goes back for any page it missed or that still looks unfilled, and checks the page count against Word's status bar ("Page N of M").
+6. **Check.** The words read from the pages and notes are compared with Word's own count in the status bar ("N words"). Complete captures of the mock documents read 94 to 100% of it. Below 90%, or with a page still unfilled, the Markdown is written but the command warns, lists the pages, and exits with `incomplete` (9).
 3. **Notes.** The note text is not on the page. Clicking a footnote mark opens a note panel that shows one note at a time ("1 / 4") with Previous and Next buttons; the reader opens it from the first mark and steps through with Next. Endnotes have their own sequence, read the same way.
 4. **Comments.** The Comments button opens a pane of thread cards in document order, built only near view, so the reader scrolls it, expanding "N more replies". Each post gives its author, its time ("December 21, 2026 at 4:00 AM") and its HTML. A resolved thread is labelled "Resolved comment thread …".
 5. **Convert.** `WordHtmlParser` (AngleSharp) turns the pages into a model of blocks (paragraphs with their kind, list marker and indent; tables; rules) and inline runs (styled text, links, line breaks, pictures, note references, comment ends). `MarkdownWriter` writes the Markdown and the image files. The capture can be saved (`--save-capture`) and converted again later without a browser.
 
 Details that matter:
 
-- **Page furniture.** Headers, footers and page numbers repeat on every page and are left out. A paragraph split by a page break appears on both pages with the same id; the parts are joined, and the second part can start with the last line of the first, which is dropped. A table split by a page break is joined by row index; Word's repeated header row (`aria-hidden`) is dropped.
+- **Page furniture.** Headers, footers and page numbers repeat on every page and are left out; the JSON result says when there were any (`headersAndFootersLeftOut`). A paragraph split by a page break appears on both pages with the same id; the parts are joined, and the second part can start with the last line of the first, which is dropped. A table split by a page break is joined: a table that ends a page and one that starts the next are one table (Word keeps a paragraph between two tables). A row split by the break has the same row index in both parts and is joined cell by cell, with the paragraphs and nested tables inside joined the same way. Word's repeated header row (`aria-hidden`) is dropped. The kept copies of two pages can come from slightly different layouts, so the top of one page can repeat the end of the one before: a paragraph whose id was already read with the same text, or a row whose index was already passed, is left out.
+- **Layout tables.** Forms and templates are often built as a table that holds other tables, lists and whole sections of text, several levels deep. A Markdown table holds one line per cell and cannot nest, so a table is written as its contents when every row is a single full-width cell, or when a full-width row holds a nested table, a list, a heading or several paragraphs. The full-width rows become ordinary paragraphs, lists and tables, and each run of rows with several cells (the label and value rows of a form) becomes a table of its own. A small table inside an ordinary cell is written on one line per row, cells separated by " / ", and an empty one not at all. Columns empty in every row are dropped (Word's spans can add up to more columns than a table shows).
+- **Lists in table cells** keep Word's markers ("1)", "a.") and show their levels by indenting with `&nbsp;`, since Markdown lists cannot be used in a cell.
+- **Emphasis** that Word split at spell-check or revision boundaries is tidied: a space between two bold runs is bold (`**Go here**`, not `**Go** **here**`), and emphasis that stops inside a word covers the whole word.
+- **Headings by size** (`--infer-headings`, off by default): a short paragraph on its own in the Normal style, in text at least 2 points larger than the body text and at least 16 points (or 14 points and bold), becomes a heading, with larger sizes at higher levels. Off by default because a large bold line is not always meant as a heading.
+- **Links** through Microsoft Defender Safe Links (`*.safelinks.protection.outlook.com/?url=…`) are unwrapped to the address they protect. Links to bookmarks in the document are written as their text.
 - **Formatting the style implies** (italic in a quote, a caption, a heading 4) is not repeated as emphasis.
 - **Comment markers.** The highlight spans carry no thread id, so the n-th comment start in the document is the n-th thread in the pane (the pane lists threads in document order). The marker goes where the highlighted text ends; a resolved comment has no highlight, so its marker goes after the run where it starts. The "Pipe" classes only draw the bar in the margin.
 - **Pictures** are saved as Word sent them: at the image's own resolution, except that very large images arrive scaled down (a 4000-pixel photo arrived 1600 pixels wide). A cropped or turned picture is rendered in the page as it appears, at that resolution, and saved as rendered. Charts, SmartArt, shapes and text boxes arrive as rendered PNG images.
@@ -365,6 +372,9 @@ The Markdown rules follow the mock document requirements: Title and Heading 1 as
 - A line break inside a comment is not kept (the pane does not show it in its markup).
 - Old `.doc` files are not supported (the read-only viewer has no text layer).
 - Long documents take time: Word fills in pages only as they come into view, so every page is scrolled past (a 301-page document takes about two minutes).
+- Colours, shading and font sizes are not kept, though in forms they can carry meaning (label and value cells, a highlighted question).
+- Links to bookmarks lose their target; headers and footers are left out.
+
 ## Data model
 
 ```csharp
@@ -668,6 +678,28 @@ What it took:
 - **Very large pictures** arrive scaled down: a 4000-pixel photo came as 1600 pixels. Charts, SmartArt and shapes arrive as Word's own renders, at about half the resolution of the expected pictures.
 
 **Unverified.** Real documents with sections, columns, content controls, or more comments than the pane shows at once (it is scrolled, but only ten threads have been read). Only the mock documents have been read.
+### 2026-12-31: a complex form in another tenant lost most of its text
+
+**Question.** In another tenant, `spm doc` on a 16-page landscape form lost most of its text without reporting it, and turned its tables into junk. The form was built as a layout table holding tables four levels deep. Why? (Investigated there by a separate agent, from structure only, with no document text; checked and fixed here.)
+
+**Result.**
+- **Text missing, silently.** On pages 1–13 Word had laid out the paragraphs as empty shells and not yet filled them in when the reader moved on after its fixed 600 ms. Only the last screen, where the reader waits at the end, was complete. Two runs read 2,175 and 1,146 of Word's 5,125 words, and neither said so. A later, emptier copy of a page could also replace a fuller one.
+- **Junk tables.** The layout table's first row ran over eight pages. Each part starts again at row index 1, and a part was joined only when it started at a higher row index, so it became eight one-row tables. Their nested tables printed as ` / ` separators around empty cells.
+- **Nested content lost.** Nested tables were squeezed into one cell line each, and the forms four levels down went with them.
+- **Smaller faults.** Form B came out 9 columns wide, because Word's spans add up to more columns than the table shows. Lists in cells lost their levels and were renumbered. Bold was split as `**Go** **here**` and `**strateg**y`. Large Normal-style titles stayed plain text.
+
+**Fix.** Wait for the pages on screen to fill, keep the fullest copy of each page, go back to pages still unfilled, and compare the words with Word's count: an incomplete capture now warns and exits with `incomplete` (9). Join tables across page breaks when one ends a page and the next starts the following page, including a row split in two and the tables inside it. Write layout tables as their contents, drop empty columns, keep list markers and levels in cells, tidy split emphasis, unwrap Safe Links, and infer headings from size on request (`--infer-headings`). See [Document conversion](#document-conversion). The mock documents score as before.
+
+**Replica.** The source document is protected by a sensitivity label, so it cannot be read here. A content-free replica was built from the investigation's description instead: a layout table holding a chooser, Form A four levels deep with a metrics table, a two-level `1)`/`a.` list, Form B on an irregular six-column grid, reference tables with merged headers, 20 links and 2 bookmarks, over 11 landscape pages. Read three times in Word for the web, all 295 paragraphs came out in document order (checked against the list desktop Word gives), with identical Markdown each time. Each run took about 25 seconds and read 98 to 101% of Word's word count. Other results:
+- 18 external links, with the Safe Links one unwrapped; the 2 bookmark links as text.
+- Form A's label rows and Form B's as two-column tables.
+- The metrics table as a table of its own.
+- The `1)`/`a.` list nested.
+
+The three runs first differed: one repeated two paragraphs of a table row split across pages. The kept copies of two pages had come from slightly different layouts, so the top of one page repeated the end of the one before. Paragraphs are now identified by Word's paragraph id and rows by their index, and a paragraph or row already read is left out.
+
+**Unverified.** Whether the wait is enough in the other tenant; the completeness check will say if it is not.
+
 ## Implementation status
 
 | Part | State |

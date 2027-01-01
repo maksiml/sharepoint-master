@@ -381,4 +381,174 @@ public class DocumentTests
     [Fact]
     public void An_empty_document_gives_empty_markdown() =>
         Assert.Equal("", Convert(Page(P(Run("")))));
+
+    [Fact]
+    public void A_title_separated_by_an_en_dash_is_trimmed() =>
+        Assert.Equal("Plan", DocumentReader.Title("Plan.docx \u2013 Word"));
+
+    // ---- forms and layout tables ---------------------------------------------------------
+
+    private static string Cell(string inner, string attributes = "") =>
+        $"<td {attributes}><div class=\"TableCellContent\">{inner}</div></td>";
+
+    private static string Tr(int index, params string[] cells) => $"<tr aria-rowindex=\"{index}\">{string.Concat(cells)}</tr>";
+
+    private static string Tbl(params string[] rows) => "<table class=\"Table\"><tbody>" + string.Concat(rows) + "</tbody></table>";
+
+    [Fact]
+    public void Row_one_split_across_three_pages_is_one_row()
+    {
+        // A one-column layout table whose first row runs over three pages: every part starts with row 1.
+        var md = Convert(
+            Page(Tbl(Tr(1, Cell(P(Run("First part of the row."), id: "1"))))),
+            Page(Tbl(Tr(1, Cell(P(Run("Second part."), id: "2"))))),
+            Page(Tbl(Tr(1, Cell(P(Run("Third part."), id: "3"))), Tr(2, Cell(P(Run("Row two."), id: "4"))))));
+
+        Assert.Equal("First part of the row.\n\nSecond part.\n\nThird part.\n\nRow two.\n", md);
+    }
+
+    [Fact]
+    public void A_nested_table_split_inside_a_split_row_is_joined()
+    {
+        string Inner(params (int Index, string A, string B)[] rows) =>
+            Tbl(rows.Select(r => Tr(r.Index, Cell(P(Run(r.A), id: "a" + r.Index)), Cell(P(Run(r.B), id: "b" + r.Index)))).ToArray());
+
+        var md = Convert(
+            Page(Tbl(Tr(1, Cell(P(Run("Metrics:"), id: "m") + Inner((1, "Metric", "Value"), (2, "Speed", "12")))))),
+            Page(Tbl(Tr(1, Cell(Inner((3, "Weight", "4")))))));
+
+        Assert.Equal("Metrics:\n\n| Metric | Value |\n| --- | --- |\n| Speed | 12 |\n| Weight | 4 |\n", md);
+    }
+
+    [Fact]
+    public void A_form_keeps_its_label_rows_as_a_table_and_writes_full_width_rows_as_text()
+    {
+        var question = P(Marker("1.") + Run("Why is this needed?", "font-weight: bold;"), style: "padding-left: 24px;", id: "q");
+        var md = Convert(Page(Tbl(
+            Tr(1, Cell(P(Run("Name:", "font-weight: bold;"), id: "l1")), Cell(P(Run("Sample value"), id: "v1"))),
+            Tr(2, Cell(P(Run("Team:", "font-weight: bold;"), id: "l2")), Cell(P(Run("Sample team"), id: "v2"))),
+            Tr(3, Cell(question, "colspan=\"2\"")),
+            Tr(4, Cell(P(Run("First answer line."), id: "a1") + P(Run("Second answer line."), id: "a2"), "colspan=\"2\"")))));
+
+        Assert.Equal(
+            "| **Name:** | Sample value |\n| --- | --- |\n| **Team:** | Sample team |\n\n1. **Why is this needed?**\n\nFirst answer line.\n\nSecond answer line.\n",
+            md);
+    }
+
+    [Fact]
+    public void Paragraphs_and_rows_repeated_by_overlapping_page_copies_are_read_once()
+    {
+        // Page 2 was copied from a slightly later layout than page 1: it repeats the start of the
+        // split row (paragraphs a and b, and row 1 of the table) before going on.
+        var md = Convert(
+            Page(Tbl(
+                Tr(1, Cell(P(Run("Label"), id: "l")), Cell(P(Run("Value"), id: "v"))),
+                Tr(2, Cell(P(Run("Answer paragraph a."), id: "a") + P(Run("Answer paragraph b."), id: "b"), "colspan=\"2\"")))),
+            Page(Tbl(
+                Tr(1, Cell(P(Run("Label"), id: "l")), Cell(P(Run("Value"), id: "v"))),
+                Tr(2, Cell(P(Run("Answer paragraph a."), id: "a") + P(Run("Answer paragraph b."), id: "b") + P(Run("Answer paragraph c."), id: "c"), "colspan=\"2\"")))));
+
+        Assert.Equal("| Label | Value |\n| --- | --- |\n\nAnswer paragraph a.\n\nAnswer paragraph b.\n\nAnswer paragraph c.\n", md);
+    }
+
+    [Fact]
+    public void A_cell_holding_only_an_empty_nested_table_writes_nothing_for_it()
+    {
+        var empty = Tbl(Tr(1, Cell(P(Run(""), id: "e1")), Cell(P(Run(""), id: "e2"))));
+        var md = Convert(Page(Tbl(Tr(1, Cell(P(Run("Left"), id: "l")), Cell(empty)), Tr(2, Cell(P(Run("A"), id: "a")), Cell(P(Run("B"), id: "b"))))));
+
+        Assert.Equal("| Left |  |\n| --- | --- |\n| A | B |\n", md);
+        Assert.DoesNotContain("/", md);
+    }
+
+    [Fact]
+    public void Columns_empty_in_every_row_are_dropped()
+    {
+        // Spans that add up to more columns than the table shows.
+        var md = Convert(Page(Tbl(
+            Tr(1, Cell(P(Run("Label"), id: "1"), "colspan=\"2\""), Cell(P(Run("Value"), id: "2"), "colspan=\"4\"")),
+            Tr(2, Cell(P(Run("Other"), id: "3"), "colspan=\"2\""), Cell(P(Run("Text"), id: "4"), "colspan=\"4\"")))));
+
+        Assert.Equal("| Label | Value |\n| --- | --- |\n| Other | Text |\n", md);
+    }
+
+    [Fact]
+    public void A_two_level_list_in_a_cell_keeps_its_markers_and_levels()
+    {
+        var list = P(Run("Steps:"), id: "s")
+                   + P(Marker("1)") + Run("Prepare"), style: "padding-left: 24px;", id: "1")
+                   + P(Marker("a.") + Run("Read the notes"), style: "padding-left: 48px;", id: "2")
+                   + P(Marker("b.") + Run("Ask"), style: "padding-left: 48px;", id: "3")
+                   + P(Marker("2)") + Run("Send"), style: "padding-left: 24px;", id: "4");
+        var md = Convert(Page(Tbl(Tr(1, Cell(P(Run("Task"), id: "t")), Cell(list)))));
+
+        Assert.Equal("| Task | Steps:<br>1) Prepare<br>&nbsp;&nbsp;&nbsp;&nbsp;a. Read the notes<br>&nbsp;&nbsp;&nbsp;&nbsp;b. Ask<br>2) Send |\n| --- | --- |\n", md);
+    }
+
+    // ---- emphasis, headings, links ------------------------------------------------------
+
+    [Fact]
+    public void Bold_split_by_a_space_or_inside_a_word_is_tidied()
+    {
+        const string b = "font-weight: bold;";
+        var md = Convert(Page(P(Run("Go", b) + Run(" ") + Run("here", b) + Run(", a ") + Run("strateg", b) + Run("y and best ") + Run("practice", b) + Run("s."))));
+
+        Assert.Equal("**Go here**, a **strategy** and best **practices**.\n", md);
+    }
+
+    [Fact]
+    public void Large_text_becomes_a_heading_only_when_asked()
+    {
+        var capture = new DocumentCapture
+        {
+            Url = "x",
+            Pages = [Page(
+                P(Run("Form Template", "font-size: 20pt; font-weight: bold;"), id: "1"),
+                P(Run("Body text in the usual size.", "font-size: 10pt;"), id: "2"),
+                P(Run("Sample Section", "font-size: 16pt;"), id: "3"),
+                P(Run("More body text, long enough to set the body size.", "font-size: 10pt;"), id: "4"))],
+        };
+        var model = WordHtmlParser.Parse(capture);
+
+        Assert.StartsWith("**Form Template**\n", MarkdownWriter.Write(model, capture).Markdown);
+        Assert.Equal(
+            "# Form Template\n\nBody text in the usual size.\n\n## Sample Section\n\nMore body text, long enough to set the body size.\n",
+            MarkdownWriter.Write(model, capture, new MarkdownOptions(InferHeadings: true)).Markdown);
+    }
+
+    [Theory]
+    [InlineData("https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&data=x&reserved=0", "https://example.com/a?b=1")]
+    [InlineData("https://example.com/page", "https://example.com/page")]
+    [InlineData("bookmark://_Toc1", "bookmark://_Toc1")]
+    public void Safe_links_are_unwrapped(string href, string expected) =>
+        Assert.Equal(expected, WordHtmlParser.LinkTarget(href));
+
+    // ---- completeness -------------------------------------------------------------------
+
+    [Fact]
+    public void Paragraph_shells_and_missing_words_make_a_capture_incomplete()
+    {
+        var shell = "<div class=\"ParagraphTrackItem\"><p class=\"ParagraphTextContent\" paraid=\"9\"></p></div>";
+        var filled = new DocumentCapture { Url = "x", WordCount = 4, PageCount = 1, Pages = [Page(P(Run("Four words are here.")))] };
+        var shells = filled with { Pages = [Page(P(Run("Four words")), shell)] };
+        var fewer = filled with { WordCount = 40 };
+
+        Assert.True(DocumentCompleteness.Check(filled).Complete);
+        Assert.Equal([1], DocumentCompleteness.Check(shells).IncompletePages);
+        Assert.False(DocumentCompleteness.Check(fewer).Complete);
+        Assert.Contains("4 of the 40 words", DocumentCompleteness.Check(fewer).Warning());
+    }
+
+    [Fact]
+    public void The_fullest_copy_of_a_page_is_kept()
+    {
+        var empty = WordHtmlParser.Fill(Page("<div class=\"ParagraphTrackItem\"><p class=\"ParagraphTextContent\"></p></div>"));
+        var full = WordHtmlParser.Fill(Page(P(Run("Filled in now."))));
+
+        Assert.Equal((1, 0, 1), (empty.Paragraphs, empty.Filled, empty.Shells));
+        Assert.True(DocumentReader.Better(full, empty));
+        Assert.False(DocumentReader.Better(empty, full));
+        Assert.True(DocumentReader.Thin(empty));
+        Assert.False(DocumentReader.Thin(full));
+    }
 }

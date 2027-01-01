@@ -46,3 +46,6 @@ public sealed record CapturedPost(string Author, string When, string Html);
 
 /// <summary>A picture rendered by the browser as it appears on the page, as a data URL.</summary>
 public sealed record RenderedImage(int Page, int Index, string DataUrl);
+
+/// <summary>How completely Word has filled in a page; see <see cref="WordHtmlParser.Fill"/>.</summary>
+public sealed record PageFill(int Paragraphs, int Filled, int Shells, int Characters, int Words, int FurnitureCharacters = 0);

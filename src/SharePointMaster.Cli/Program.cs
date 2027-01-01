@@ -362,6 +362,10 @@ var docOut = new Option<string?>("--out")
 };
 var docNoComments = new Option<bool>("--no-comments") { Description = "Leave out the comments." };
 var docNoImages = new Option<bool>("--no-images") { Description = "Do not save pictures; keep only their descriptions." };
+var docInferHeadings = new Option<bool>("--infer-headings")
+{
+    Description = "Make headings of short paragraphs in large text (16 pt, or 14 pt bold) that use no heading style, as forms and templates often have.",
+};
 var docSaveCapture = new Option<string?>("--save-capture")
 {
     Description = "Diagnostic: also save what the page showed as JSON, to convert again later. Contains the document's content.",
@@ -374,6 +378,7 @@ docCommand.Arguments.Add(docUrl);
 docCommand.Options.Add(docOut);
 docCommand.Options.Add(docNoComments);
 docCommand.Options.Add(docNoImages);
+docCommand.Options.Add(docInferHeadings);
 docCommand.Options.Add(docSaveCapture);
 docCommand.Options.Add(docTimeout);
 docCommand.SetAction((parse, ct) => Run(parse, async context =>
@@ -395,22 +400,34 @@ docCommand.SetAction((parse, ct) => Run(parse, async context =>
         context.Log($"doc: capture saved to {full}");
     }
 
-    var export = DocumentExporter.Write(capture, parse.GetValue(docOut), new MarkdownOptions(!parse.GetValue(docNoImages), comments));
+    var export = DocumentExporter.Write(capture, parse.GetValue(docOut), new MarkdownOptions(!parse.GetValue(docNoImages), comments, InferHeadings: parse.GetValue(docInferHeadings)));
     var stats = export.Result.Stats;
     if (comments && stats.CommentMarkers < stats.Comments)
     {
         context.Log($"doc: {stats.Comments - stats.CommentMarkers} comments could not be placed in the text; they are listed at the end");
     }
 
+    var warnings = new List<string>();
     if (comments && capture.CommentsRead && stats.CommentStarts > stats.Comments)
     {
-        context.Log($"doc: the text marks {stats.CommentStarts} comments but the comments pane listed {stats.Comments}; some comments are missing");
+        warnings.Add($"The text marks {stats.CommentStarts} comments but the comments pane listed {stats.Comments}; some comments are missing.");
     }
+
+    var completeness = DocumentCompleteness.Check(capture);
+    if (completeness.Warning() is { } incomplete) warnings.Add(incomplete);
+    foreach (var warning in warnings) context.Log("doc: " + warning);
+    if (!completeness.Complete) context.ExitCode = ExitCode.Incomplete;
 
     context.Result(
         new
         {
-            ok = true,
+            ok = completeness.Complete,
+            complete = completeness.Complete,
+            expectedWords = completeness.ExpectedWords,
+            capturedWords = completeness.CapturedWords,
+            incompletePages = completeness.IncompletePages,
+            headersAndFootersLeftOut = completeness.HeadersOrFooters,
+            warnings,
             @out = export.MarkdownPath,
             folder = export.Folder,
             title = capture.Title,
@@ -430,7 +447,8 @@ docCommand.SetAction((parse, ct) => Run(parse, async context =>
             resolvedComments = comments ? stats.ResolvedComments : (int?)null,
         },
         $"Wrote {export.MarkdownPath} ({capture.Pages.Count} pages, {stats.Images} pictures"
-        + (comments ? $", {stats.Comments} comment threads" : "") + ").",
+        + (comments ? $", {stats.Comments} comment threads" : "") + ")."
+        + (completeness.Complete ? "" : " INCOMPLETE: " + completeness.Warning()),
         humanToStdout: true);
 }));
 root.Subcommands.Add(docCommand);
